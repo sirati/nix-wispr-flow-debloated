@@ -15,4 +15,5 @@ exec nix build -L --impure --no-link --print-out-paths --expr "
     bundles = map (path: builtins.path { inherit path; })
       (builtins.filter (path: path != \"\")
         (pkgs.lib.splitString \":\" (builtins.getEnv \"WISPR_TEST_BUNDLES\")));
-  in import $here/queue.nix { inherit pkgs bundles; $api_arg }"
+    wispr-flow-linux = pin lock.nodes.root.inputs.wispr-flow-linux;
+  in import $here/queue.nix { inherit pkgs bundles wispr-flow-linux; $api_arg }"

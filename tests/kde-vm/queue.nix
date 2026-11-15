@@ -2,10 +2,13 @@
 # Package builds only compile the test executables; they never execute them.
 {
   pkgs,
+  # The port's source: the Electron checks use the Electron Wispr runs on.
+  wispr-flow-linux,
   apiSource ? null,
   bundles ? [ ],
 }:
 let
+  inherit (import ../../electron.nix { inherit pkgs wispr-flow-linux; }) electron;
   daemon = (pkgs.callPackage ../../wispr-headless/daemon { }).overrideAttrs (old: {
     doCheck = false;
     postBuild = (old.postBuild or "") + ''
@@ -85,7 +88,7 @@ let
         pkgs.bash
         pkgs.coreutils
         pkgs.nodejs
-        pkgs.electron_42
+        electron
         pkgs.xvfb-run
         pkgs.xdotool
         pkgs.procps

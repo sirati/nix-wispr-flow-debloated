@@ -17,7 +17,8 @@
 # installer-pin.sh. If native-modules-version.txt moves, the two addon hashes
 # below fail to match; fetch the new SHA256SUMS, check the lock's patch_sha256
 # against scripts/patches/v8-14.8-better-sqlite3-multiple-ciphers.patch, and
-# update them.
+# update them. Under the Electron 42 bridge (electron.nix) the addons are
+# built here instead.
 #
 # flake.nix applies this to the pinned wispr-flow-linux source; the result is
 # the NixOS module.
@@ -51,21 +52,33 @@ let
     sha256 = pinValue "WISPR_INSTALLER_SHA256";
   };
 
-  # Prebuilt Linux sqlite addons for Electron 42 (ABI 146), published by the
-  # port at the tag in native-modules-version.txt. Checked against the
-  # release's SHA256SUMS and lock (patch_sha256 matches the repo's patch).
+  # The Electron Wispr runs on, and the Electron 42 bridge (see electron.nix).
+  electron = import ./electron.nix { inherit pkgs wispr-flow-linux; };
+
+  # Prebuilt Linux sqlite addons, published by the port at the tag in
+  # native-modules-version.txt. Checked against the release's SHA256SUMS and
+  # lock (patch_sha256 matches the repo's patch). Under the bridge, the ones
+  # built for Electron 43 instead.
   nativeTag = lib.removeSuffix "\n" (
     builtins.readFile "${wispr-flow-linux}/native-modules-version.txt"
   );
   nativeUrl = "https://github.com/wispr-flow-linux/native-modules/releases/download/${nativeTag}";
-  betterSqlite3 = pkgs.fetchurl {
-    url = "${nativeUrl}/better_sqlite3-x86_64.node";
-    hash = "sha256-omxv7HC7bTHDhglJGwORuOrfPZwsxYTVTxYBhX4JDj8=";
-  };
-  nodeSqlite3 = pkgs.fetchurl {
-    url = "${nativeUrl}/node_sqlite3-x86_64.node";
-    hash = "sha256-yb0EGfd++ztdOmkf2gTiZfdArY3BlfC1YAPN6skumjQ=";
-  };
+  betterSqlite3 =
+    if electron.bridge then
+      "${electron.sqliteAddons}/better_sqlite3.node"
+    else
+      pkgs.fetchurl {
+        url = "${nativeUrl}/better_sqlite3-x86_64.node";
+        hash = "sha256-omxv7HC7bTHDhglJGwORuOrfPZwsxYTVTxYBhX4JDj8=";
+      };
+  nodeSqlite3 =
+    if electron.bridge then
+      "${electron.sqliteAddons}/node_sqlite3.node"
+    else
+      pkgs.fetchurl {
+        url = "${nativeUrl}/node_sqlite3-x86_64.node";
+        hash = "sha256-yb0EGfd++ztdOmkf2gTiZfdArY3BlfC1YAPN6skumjQ=";
+      };
 
   replaceOnce =
     from: to: s:
@@ -250,7 +263,7 @@ ${lib.optionalString (cfg.shim != null) ''
       install -m755 ${helperIme}/bin/wispr-flow-linux-helper stage/Release/wispr-flow-linux-helper
       chmod 0755 stage/Release/wispr-flow-linux-helper'' buildPhase;
 
-  base = (pkgs.callPackage "${wispr-flow-linux}/nix/wispr-flow.nix" { }).overrideAttrs (old: {
+  base = (pkgs.callPackage electron.recipe electron.recipeArgs).overrideAttrs (old: {
     # Replaces the recipe's `src`, which would otherwise import a local .exe.
     src = installer;
 

@@ -72,8 +72,14 @@
         llama-cpp = pkgs.callPackage ./llama-cpp { };
       };
 
-      checks.${system} = {
-        inherit (self.packages.${system}) wispr-headless wispr-ime;
-      };
+      checks.${system} =
+        let
+          electron = import ./electron.nix { inherit pkgs wispr-flow-linux; };
+        in
+        {
+          inherit (self.packages.${system}) wispr-headless wispr-ime;
+        }
+        # The Electron 42 bridge's addons, smoke-tested under Electron 43.
+        // nixpkgs.lib.optionalAttrs electron.bridge { wispr-sqlite-addons = electron.sqliteAddons; };
     };
 }
