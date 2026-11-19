@@ -131,6 +131,12 @@ With local recognition configured, cloud
 processing bubbles also have a green circular-arrow button. It runs local
 recognition on the retained audio while Wispr continues. The first nonempty
 transcript wins one delivery; later results cannot insert a duplicate.
+A local transcript closes the bubble at once: queued audio is then never sent
+to Wispr, and Wispr's later result for audio it already has is dropped.
+If Wispr does not start recording a queued dictation within 10 seconds of its
+key press, the bubble shows an amber `!` and `No reply`, the next dictation
+gets Wispr, and the audio stays 30 minutes for the green button. A key press
+sent before Wispr's helper runs, just after launch, waits for the helper.
 When recognition finishes without words, the session closes without inserting
 or submitting anything. Empty local results do not offer repeated local
 retries; an already running cloud request may still supply a transcript.
