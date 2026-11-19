@@ -15,7 +15,10 @@ const context = vm.createContext({ require, Buffer, setTimeout, clearTimeout, se
 const source = fs.readFileSync(path.join(__dirname, "../shim.js"), "utf8");
 vm.runInContext(source.slice(0, source.indexOf("// Nothing here may stop Wispr")) + `
   globalThis.testing = { createCloudRetry, createPasteRouter, gateHelper, escapeHelper, unescapeHelper, patchWisprBundle, nativeNotice, pasteContext,
-    setGate(gate) { pasteGate = gate; } };
+    setGate(gate) { pasteGate = gate; },
+    helper() { return helperLink; },
+    onHelperReady(callback) { onHelperReady = callback; },
+    settleMs: HELPER_FIRST_MESSAGE_SETTLE_MS };
 `, context);
 const { testing } = context;
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -279,6 +282,30 @@ test("Wispr's custom copy notification preserves its transcript for the Rust UI"
   const notice = testing.nativeNotice({ type: "VoidDictation", variant: "custom", component: "voidDictation", body: "kept text" }, "en-US");
   assert.equal(notice.op, "recover");
   assert.equal(notice.text, "kept text");
+});
+
+test("keys go to a new helper only once Wispr reads it, and not to one that exited", async () => {
+  const helper = new EventEmitter(), fd = new EventEmitter();
+  helper.stdin = { write() { return true; } };
+  helper.stdio = [helper.stdin, null, null, fd];
+  let readied = 0;
+  testing.onHelperReady(() => readied++);
+  testing.gateHelper(helper);
+  const link = testing.helper();
+  assert.equal(link.ready, false, "Wispr may not listen yet");
+  const frame = (message) => testing.escapeHelper(JSON.stringify(message)) + "|";
+  fd.emit("data", frame({ HelperAPIRequest: { uuid: "first", AccessibilityStatus: { payload: {} } } }));
+  assert.equal(link.ready, false, "the first message only starts the settle time");
+  await new Promise((resolve) => setTimeout(resolve, testing.settleMs + 50));
+  assert.equal(link.ready, true);
+  assert.equal(readied, 1, "deferred presses are replayed once");
+  const injected = [];
+  fd.on("data", (chunk) => injected.push(JSON.parse(testing.unescapeHelper(String(chunk).slice(0, -1)))));
+  link.inject(90, true);
+  assert.equal(injected[0].HelperAPIRequest.KeypressEvent.payload.key, 90);
+  helper.emit("exit");
+  assert.equal(testing.helper(), null);
+  testing.onHelperReady(null);
 });
 
 test("a late native paste failure keeps its UUID across async recovery callbacks", async () => {

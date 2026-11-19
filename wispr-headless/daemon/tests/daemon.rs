@@ -270,6 +270,64 @@ fn local_alternative_inserts_once_and_suppresses_the_later_cloud_result() {
 }
 
 #[test]
+fn a_job_wispr_never_takes_gives_the_slot_to_the_next_and_keeps_its_audio() {
+    let (_tone, path, _) = tone_file(16000);
+    let (_model, config, _) = working_asr_config();
+    let mut daemon = Daemon::start_with_env(
+        &format!("cat {path}"),
+        &["--asr-config", &config],
+        &[("WISPR_HEADLESS_TEST_ACCEPT_MS", "300")],
+    );
+    // Wispr misses the first press (its helper was not running yet).
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+    let first = daemon.next_op("cloudStart")["id"].as_u64().unwrap();
+    assert_eq!(daemon.next_op("wisprKey"), wispr_key("ptt", true));
+    std::thread::sleep(Duration::from_millis(100));
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+    std::thread::sleep(Duration::from_millis(100));
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    // The key is let go, and the next dictation does not wait behind it.
+    assert_eq!(daemon.next_op("wisprKey"), wispr_key("ptt", false));
+    assert_eq!(daemon.next_op("cloudStart")["id"], first + 1);
+    assert_eq!(daemon.next_op("wisprKey"), wispr_key("ptt", true));
+    // The first one's audio still goes to the local model.
+    daemon.send(&format!(r#"{{"op":"localAlternative","id":{first}}}"#));
+    assert_eq!(daemon.until("insertTranscript")["text"], "local words");
+}
+
+#[test]
+fn a_queued_job_delivered_locally_is_never_sent_to_wispr() {
+    let (_tone, path, _) = tone_file(16000);
+    let (_model, config, _) = working_asr_config();
+    let mut daemon = Daemon::start_with(&format!("cat {path}"), &["--asr-config", &config]);
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+    let first = daemon.next_op("cloudStart")["id"].as_u64().unwrap();
+    daemon.next_op("wisprKey");
+    daemon.send(r#"{"op":"start","uuid":"first"}"#);
+    daemon.next_op("started");
+    std::thread::sleep(Duration::from_millis(100));
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    assert_eq!(daemon.next_op("wisprKey"), wispr_key("ptt", false));
+    daemon.send(r#"{"op":"stop"}"#);
+    daemon.next_op("done");
+    // The second waits behind the first while Wispr processes it, and the
+    // local model takes it meanwhile.
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+    std::thread::sleep(Duration::from_millis(100));
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    daemon.quiet(100);
+    daemon.send(&format!(r#"{{"op":"localAlternative","id":{}}}"#, first + 1));
+    assert_eq!(daemon.next_op("insertTranscript")["text"], "local words");
+    assert_eq!(daemon.next_op("transcript")["text"], "local words");
+    // Once Wispr is done with the first, nothing is left for it.
+    daemon.send(&format!(
+        r#"{{"op":"cloudState","value":"idle","id":{first},"attempt":0}}"#
+    ));
+    daemon.quiet(1500);
+}
+
+#[test]
 fn overlapping_local_dictations_share_one_model_process() {
     let (_tone, path, _) = tone_file(16000);
     let (_model, config, starts) = working_asr_config();
@@ -1106,6 +1164,16 @@ impl Daemon {
     }
 
     /// No message but logs for `ms`.
+    /// The next message with this op, whatever comes before it.
+    fn until(&mut self, op: &str) -> Value {
+        loop {
+            let v = self.next();
+            if v["op"] == op {
+                return v;
+            }
+        }
+    }
+
     fn quiet(&mut self, ms: u64) {
         let end = std::time::Instant::now() + Duration::from_millis(ms);
         while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {

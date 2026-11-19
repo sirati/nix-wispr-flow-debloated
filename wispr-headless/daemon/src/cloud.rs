@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 // Wispr's paste can arrive after its idle status. Keep that route, but do
 // not leave a broker worker alive forever for an empty/no-speech result.
 const LATE_PASTE_FOR: Duration = Duration::from_secs(600);
+// A job Wispr never started has no paste coming, and its audio is the only
+// copy: keep it longer for a local retry.
+const UNANSWERED_FOR: Duration = Duration::from_secs(1800);
 
 pub struct Job<T> {
     pub destination: Option<T>,
@@ -29,6 +32,8 @@ pub struct Job<T> {
     pub retry_status: Option<crate::bar::RetryStatus>,
     pub external: bool,
     pub cancelled: bool,
+    /// Wispr never asked to record it after its key press.
+    pub unanswered: bool,
     completed_at: Option<Instant>,
     pub icon: Option<std::sync::Arc<crate::icon::Icon>>,
 }
@@ -72,11 +77,16 @@ impl<T> Queue<T> {
                 retry_status: None,
                 external: false,
                 cancelled: false,
+                unanswered: false,
                 completed_at: None,
                 icon: None,
             },
         );
         self.waiting.push_back(id);
+    }
+
+    pub fn has_waiting(&self) -> bool {
+        self.waiting.iter().any(|id| self.jobs.contains_key(id))
     }
 
     pub fn next(&mut self) -> Option<u64> {
@@ -215,11 +225,55 @@ impl<T> Queue<T> {
         self.prune();
     }
 
+    /// Wispr never asked to record the active job after its key press: the
+    /// slot goes to the next job, and the audio stays for a local retry.
+    pub fn unanswered(&mut self) -> Option<u64> {
+        let id = self.active?;
+        let job = self.jobs.get_mut(&id)?;
+        if job.uuid.is_some() || job.external {
+            return None;
+        }
+        job.unanswered = true;
+        job.retry_status = None;
+        self.available();
+        Some(id)
+    }
+
+    /// The local model delivered `id`, so Wispr's answer is not wanted. A
+    /// job still waiting for the slot never reaches Wispr; the active one
+    /// gives up the slot if Wispr has not started recording it (true:
+    /// release Wispr's key). One Wispr already records or processes ends
+    /// there, and its transcript is dropped (`handled`).
+    pub fn delivered_locally(&mut self, id: u64) -> bool {
+        if self.active == Some(id) {
+            let unbound = self
+                .jobs
+                .get(&id)
+                .is_some_and(|j| j.uuid.is_none() && !j.external);
+            if unbound {
+                self.available();
+            }
+            return unbound;
+        }
+        if let Some(at) = self.waiting.iter().position(|&w| w == id) {
+            self.waiting.remove(at);
+            if let Some(job) = self.jobs.get_mut(&id) {
+                job.cloud_done = true;
+                job.completed_at = Some(Instant::now());
+            }
+            self.prune();
+        }
+        false
+    }
+
     pub fn prune(&mut self) {
         self.jobs.retain(|_, j| {
-            let expired = j
-                .completed_at
-                .is_some_and(|at| at.elapsed() >= LATE_PASTE_FOR);
+            let keep_for = if j.unanswered {
+                UNANSWERED_FOR
+            } else {
+                LATE_PASTE_FOR
+            };
+            let expired = j.completed_at.is_some_and(|at| at.elapsed() >= keep_for);
             let remove = j.cloud_done && (j.claimed || expired) && !j.local_running;
             if remove {
                 if let Some(uuid) = &j.uuid {
@@ -329,6 +383,70 @@ mod tests {
         queue.prune();
         assert!(queue.jobs.is_empty());
         assert!(queue.handled("empty-result"));
+    }
+
+    #[test]
+    fn an_unanswered_job_frees_the_slot_and_keeps_its_audio_for_local() {
+        let mut queue = Queue::default();
+        queue.add(1, "first app");
+        queue.add(2, "second app");
+        queue.feed(1, &[1; 1280]);
+        queue.end(1, timing());
+        assert_eq!(queue.next(), Some(1));
+        assert_eq!(queue.unanswered(), Some(1));
+        assert_eq!(queue.next(), Some(2), "the next job gets the slot");
+        let job = &queue.jobs[&1];
+        assert!(job.unanswered && job.cloud_done && !job.claimed);
+        assert_eq!(job.audio, vec![1; 1280]);
+        // Past a late paste's wait, but not yet the unanswered one's.
+        queue.jobs.get_mut(&1).unwrap().completed_at = Some(Instant::now() - LATE_PASTE_FOR);
+        queue.prune();
+        assert!(queue.jobs.contains_key(&1));
+        assert_eq!(queue.claim(1), Some("first app"));
+        queue.prune();
+        assert!(!queue.jobs.contains_key(&1));
+    }
+
+    #[test]
+    fn a_job_wispr_started_is_not_unanswered() {
+        let mut queue = Queue::default();
+        queue.add(1, "app");
+        queue.next();
+        queue.bind("recording".into());
+        assert_eq!(queue.unanswered(), None);
+        assert_eq!(queue.active, Some(1));
+    }
+
+    #[test]
+    fn a_waiting_job_delivered_locally_never_reaches_wispr() {
+        let mut queue = Queue::default();
+        queue.add(1, "first app");
+        queue.add(2, "second app");
+        queue.add(3, "third app");
+        queue.next();
+        assert_eq!(queue.claim(2), Some("second app"));
+        assert!(!queue.delivered_locally(2));
+        assert!(!queue.jobs.contains_key(&2));
+        queue.bind("first".into());
+        queue.available();
+        assert_eq!(queue.next(), Some(3), "the delivered job is skipped");
+    }
+
+    #[test]
+    fn the_active_job_delivered_locally_frees_the_slot_unless_wispr_records_it() {
+        let mut queue = Queue::default();
+        queue.add(1, "first app");
+        queue.add(2, "second app");
+        queue.next();
+        queue.claim(1);
+        assert!(queue.delivered_locally(1), "Wispr's key is released");
+        assert!(!queue.jobs.contains_key(&1));
+        assert_eq!(queue.next(), Some(2));
+        queue.bind("recording".into());
+        queue.claim(2);
+        assert!(!queue.delivered_locally(2), "Wispr finishes what it records");
+        assert_eq!(queue.active, Some(2));
+        assert!(queue.handled("recording"), "and its transcript is dropped");
     }
 
     #[test]

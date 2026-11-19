@@ -480,7 +480,13 @@ let lastKeyAt = 0;
 let onKey = null; // (pressed: boolean, key: number) => void, set by build()
 let keyGate = null; // (pressed: boolean, key: number) => boolean, true: Wispr does not get it
 let pasteGate = null; // broker delivery for correlated Wispr transcripts
-let helperLink = null; // the running helper's { inject(key, pressed) }, see gateHelper
+let helperLink = null; // the running helper's { inject(key, pressed), ready }, see gateHelper
+let onHelperReady = null; // () => void, set by build(): the helper's link is ready
+// Wispr reads the helper's pipe once it has spawned it and set up its
+// listeners; a key pressed before that would be lost. The link is ready
+// shortly after the helper's first message, or at the latest after this.
+const HELPER_SETTLE_MS = 2000;
+const HELPER_FIRST_MESSAGE_SETTLE_MS = 500;
 
 // The helper's framing: messages separated by "|", with "|" escaped as "+2"
 // and "+" as "+1" (Wispr's IPC reader).
@@ -610,6 +616,7 @@ function gateHelper(child) {
   };
 
   const link = {
+    ready: false,
     inject(key, pressed) {
       const uuid = `wispr-headless-${process.pid}-${++injectedCount}`;
       ours.add(uuid);
@@ -620,7 +627,17 @@ function gateHelper(child) {
     },
   };
   helperLink = link;
+  const settle = () => {
+    if (link.ready || helperLink !== link) return;
+    link.ready = true;
+    trace({ ev: "helper.ready" });
+    onHelperReady?.();
+  };
+  let heard = false;
+  const settleTimer = setTimeout(settle, HELPER_SETTLE_MS);
+  settleTimer.unref?.();
   child.once("exit", () => {
+    clearTimeout(settleTimer);
     if (helperLink === link) helperLink = null;
   });
   // The message to hand on (raw, still escaped), or null to keep it.
@@ -642,6 +659,10 @@ function gateHelper(child) {
   };
   fd3.emit = function (name, chunk, ...rest) {
     if (name !== "data") return realEmit.call(this, name, chunk, ...rest);
+    if (!heard) {
+      heard = true;
+      setTimeout(settle, HELPER_FIRST_MESSAGE_SETTLE_MS);
+    }
     pending = Buffer.concat([pending, Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8")]);
     const out = [];
     let start = 0;
@@ -865,15 +886,32 @@ function build(electron) {
     popo: given(WISPR_HANDS_FREE_CODE) ? Number(WISPR_HANDS_FREE_CODE) : isMac ? 80 : 130,
   };
   const injectedDown = new Set();
+  // Pressed before Wispr's helper was ready (the daemon is up a few seconds
+  // before it): pressed once it is, unless released by then.
+  const deferredKeys = new Set();
   function pressWisprKey(action, down) {
     const key = wisprKeys[action];
     if (key === undefined) return trace({ ev: "wisprKey.unknown", action: String(action).slice(0, 20) });
-    if (!helperLink) return trace({ ev: "wisprKey.noHelper", action, down });
+    if (!helperLink?.ready) {
+      if (down) deferredKeys.add(key);
+      else deferredKeys.delete(key);
+      return trace({ ev: "wisprKey.deferred", action, down });
+    }
     if (down) injectedDown.add(key);
     else injectedDown.delete(key);
     helperLink.inject(key, down);
   }
+  onHelperReady = () => {
+    if (deferredKeys.size === 0) return;
+    trace({ ev: "wisprKey.replayed", count: deferredKeys.size });
+    for (const key of deferredKeys) {
+      injectedDown.add(key);
+      helperLink.inject(key, true);
+    }
+    deferredKeys.clear();
+  };
   function releaseWisprKeys() {
+    deferredKeys.clear();
     for (const key of injectedDown) helperLink?.inject(key, false);
     injectedDown.clear();
   }

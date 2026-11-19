@@ -246,11 +246,14 @@ pub enum RetryStatus {
     Waiting { attempt: u32, at: Instant },
     Running { attempt: u32 },
     Finished { attempt: u32 },
+    /// Wispr never started it; only the local model can still take it.
+    Unanswered,
 }
 
 impl RetryStatus {
     fn label(&self, now: Instant) -> String {
         match self {
+            Self::Unanswered => "No reply".into(),
             Self::Waiting { attempt, at } => {
                 let seconds = at
                     .saturating_duration_since(now)
@@ -768,6 +771,9 @@ impl BarState {
                         RetryStatus::Finished { .. } => {
                             check_icon(cx, cy, 16.0, [0x86, 0xef, 0xac, 0xff], &mut shapes)
                         }
+                        RetryStatus::Unanswered => {
+                            alert_icon(cx, cy, 16.0, [0xfc, 0xd3, 0x4d, 0xff], &mut shapes)
+                        }
                     }
                     texts.push(Text {
                         x: left + 22.,
@@ -1049,6 +1055,13 @@ fn check_icon(cx: f64, cy: f64, size: f64, fill: [u8; 4], shapes: &mut Vec<Shape
     shapes.push(icon_line(cx, cy, size, 2.0, (9.0, 17.0), (4.0, 12.0), fill));
 }
 
+/// An exclamation mark (lucide circle-alert's lines, M12 8v4 and the dot at
+/// 12 16, taller), stroke 2.5.
+fn alert_icon(cx: f64, cy: f64, size: f64, fill: [u8; 4], shapes: &mut Vec<Shape>) {
+    shapes.push(icon_line(cx, cy, size, 2.5, (12.0, 4.0), (12.0, 14.0), fill));
+    shapes.push(icon_line(cx, cy, size, 2.5, (12.0, 19.0), (12.0, 19.5), fill));
+}
+
 /// Round-capped clockwise retry arrow, shared with the local action button.
 fn retry_arrow(
     cx: f64,
@@ -1185,6 +1198,7 @@ mod tests {
                             RetryStatus::Waiting { attempt, at: now },
                             RetryStatus::Running { attempt },
                             RetryStatus::Finished { attempt },
+                            RetryStatus::Unanswered,
                         ] {
                             let expected = status.label(now);
                             assert!(!expected.contains("Retry") && !expected.contains("finished"));

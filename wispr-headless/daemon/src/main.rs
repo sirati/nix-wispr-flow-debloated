@@ -780,6 +780,14 @@ const EARLY_FOR_WISPR: Duration = EARLY_START_PATIENCE;
 const EARLY_FOR_SHORTCUT: Duration = Duration::from_secs(3);
 const EARLY_FOR_WISPR_KEY: Duration = Duration::from_millis(1_500);
 
+/// How long Wispr may take to ask to record a queued job after its key is
+/// pressed (about 0.2 s, or a few seconds while Wispr starts its helper)
+/// before the job counts as unanswered and the slot moves on.
+const WISPR_ACCEPT_FOR: Duration = Duration::from_secs(10);
+/// How long a Wispr status that is not about any job of ours (one left from
+/// a dictation that already ended) may hold the queue back.
+const UPSTREAM_STALE_FOR: Duration = Duration::from_secs(15);
+
 fn serve(
     cfg: &Config,
     out: &Out,
@@ -976,6 +984,15 @@ fn serve(
     let mut cloud = cloud::Queue::<destination::Session>::default();
     let mut cloud_capture: Option<CloudCapture> = None;
     let mut upstream_busy = false;
+    // Wispr's last status while no job of ours had the slot, and when.
+    let mut upstream_status = (String::from("idle"), Instant::now());
+    // The job whose key was pressed for Wispr, until Wispr asks to record it.
+    let mut slot_pressed: Option<(u64, Instant)> = None;
+    let accept_for = std::env::var("WISPR_HEADLESS_TEST_ACCEPT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(WISPR_ACCEPT_FOR);
     let mut local_processing = std::collections::BTreeMap::<u64, Option<Arc<icon::Icon>>>::new();
     let chosen = |ranked: &[mics::Ranked]| {
         let inputs = inputs.lock().expect("inputs lock poisoned");
@@ -1000,6 +1017,12 @@ fn serve(
             Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(Some(Command::Start { uuid })) => {
                 if let Some(id) = cloud.bind(uuid.clone()) {
+                    if let Some((_, at)) = slot_pressed.take().filter(|(job, _)| *job == id) {
+                        let after = at.elapsed().as_secs_f64();
+                        if after >= 1.0 {
+                            log(format!("Wispr took job {id} after {after:.1} s"));
+                        }
+                    }
                     out.send(&Event::Started { uuid });
                     if cloud.jobs[&id].cancelled {
                         out.send(&Event::Click {
@@ -1121,6 +1144,7 @@ fn serve(
             }
             Ok(Some(Command::Status { value })) => {
                 if cloud.active.is_none() {
+                    upstream_status = (value.clone(), Instant::now());
                     if matches!(
                         value.as_str(),
                         "initializing"
@@ -1436,6 +1460,17 @@ fn serve(
                 match result {
                     Ok(text) if !text.trim().is_empty() => {
                         if let Some(destination) = cloud.claim(id) {
+                            if cloud.delivered_locally(id) {
+                                log(format!(
+                                    "job {id} went to the local model before Wispr took it"
+                                ));
+                                slot_pressed = None;
+                                upstream_busy = false;
+                                out.send(&Event::WisprKey {
+                                    action: "ptt".into(),
+                                    down: false,
+                                });
+                            }
                             let commands = internal.clone();
                             std::thread::spawn(move || {
                                 let result = destination.complete(&text, false);
@@ -1553,8 +1588,43 @@ fn serve(
             };
             run_control(&mut ctl, &mut pending, &mut |a| act(a, &mut effects));
         }
+        // Wispr never asked to record the job whose key was pressed (it was
+        // still starting, or stuck): its bubble says so and keeps the audio
+        // for the local model, and the next job gets the slot.
+        if let Some((id, at)) = slot_pressed {
+            if cloud.active != Some(id) {
+                slot_pressed = None;
+            } else if at.elapsed() >= accept_for {
+                slot_pressed = None;
+                if cloud.unanswered().is_some() {
+                    log(format!(
+                        "Wispr did not take job {id} within {:.1} s; it waits for the local model",
+                        accept_for.as_secs_f64()
+                    ));
+                    upstream_busy = false;
+                    out.send(&Event::WisprKey {
+                        action: "ptt".into(),
+                        down: false,
+                    });
+                }
+            }
+        }
+        // Neither may a status left from a dictation that already ended.
+        if upstream_busy
+            && cloud.active.is_none()
+            && cloud.has_waiting()
+            && upstream_status.1.elapsed() >= UPSTREAM_STALE_FOR
+        {
+            log(format!(
+                "Wispr still says {} after {} s with no job in its slot; the queue goes on",
+                upstream_status.0,
+                upstream_status.1.elapsed().as_secs()
+            ));
+            upstream_busy = false;
+        }
         if let Some(id) = (!upstream_busy).then(|| cloud.next()).flatten() {
             upstream_busy = true;
+            slot_pressed = Some((id, Instant::now()));
             out.send(&Event::CloudStart { id });
             out.send(&Event::WisprKey {
                 action: "ptt".into(),
@@ -1580,10 +1650,12 @@ fn serve(
             cloud
                 .jobs
                 .iter()
+                // A delivered job is done, whoever delivered it: Wispr's
+                // later answer for it is dropped, not waited for.
                 .filter(|(&id, job)| {
                     !job.cancelled
                         && job.timing.is_some()
-                        && (!job.cloud_done || !job.claimed || job.local_running)
+                        && (!job.claimed || job.local_running)
                         && cloud_capture.as_ref().is_none_or(|c| c.id != id)
                 })
                 .map(|(&id, job)| bar::Processing {
@@ -1595,7 +1667,11 @@ fn serve(
                         && !job.local_empty
                         && !job.cloud_empty,
                     queued: !job.cloud_done && cloud.active != Some(id) && !job.local_running,
-                    retry_status: job.retry_status.clone(),
+                    retry_status: if job.unanswered && !job.local_running {
+                        Some(bar::RetryStatus::Unanswered)
+                    } else {
+                        job.retry_status.clone()
+                    },
                     icon: job.icon.clone(),
                 }),
         );
