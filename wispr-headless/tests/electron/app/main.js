@@ -406,12 +406,37 @@ app.whenReady().then(async () => {
   check(helperAcks.every((a) => a.ACK === true) && ["k1", "k4", "k8", "k9", "k13", "k16"].every((u) => ackedUuids.includes(u)), `the helper gets an ACK for each dropped key event (${ackedUuids.join()})`);
   check(ackedUuids.length === 16 && realUuids.every((u) => ackedUuids.includes(u)), `the helper gets one ACK per key event it sent, none for injected ones (${ackedUuids.join()})`);
 
-  // Without a helper, a wisprKey does nothing.
+  // Without a helper, a wisprKey waits for one: the next helper gets the
+  // press once Wispr reads it, then the release.
   const before = fromHelper.length;
   daemonSays({ op: "wisprKey", action: "ptt", down: true });
   await wait(200);
-  check(fromHelper.length === before, "wisprKey without a helper is ignored");
+  check(fromHelper.length === before, "wisprKey without a helper reaches nothing yet");
   for (const f of [ackFile, goFile, `${goFile}2`]) fs.rmSync(f, { force: true });
+  const ackFile2 = `${ackFile}-second`;
+  for (const f of [`${ackFile2}.go`, `${ackFile2}.go2`]) fs.writeFileSync(f, "");
+  const second = require("child_process").spawn(path.join(__dirname, "wispr-flow-linux-helper"), [ackFile2, `${ackFile2}.go`], { stdio: ["pipe", "pipe", "inherit", "pipe"] });
+  const fromSecond = [];
+  let pendingSecond = "";
+  second.stdio[3].on("data", (e) => {
+    pendingSecond += e.toString("utf8");
+    while (pendingSecond.includes("|")) {
+      const m = pendingSecond.split("|")[0];
+      pendingSecond = pendingSecond.slice(m.length + 1);
+      const request = JSON.parse(unescape(m)).HelperAPIRequest;
+      fromSecond.push(request);
+      if (request.KeypressEvent) second.stdin.write(escape(JSON.stringify({ HelperAPIResponse: { uuid: request.uuid, ACK: true } })) + "|");
+    }
+  });
+  const replayed = () => fromSecond.filter((r) => r.KeypressEvent && r.uuid.startsWith("wispr-headless-")).map((r) => `${r.KeypressEvent.payload.eventType.slice(10)} ${r.KeypressEvent.payload.key}`);
+  await until("replayed press", () => replayed().length >= 1, 5_000);
+  check(replayed().join() === "press 131", `a helper started later gets the waiting press (${replayed().join()})`);
+  daemonSays({ op: "wisprKey", action: "ptt", down: false });
+  await until("replayed release", () => replayed().length >= 2, 3_000);
+  check(replayed().join() === "press 131,release 131", `and then its release (${replayed().join()})`);
+  second.stdin.end();
+  await new Promise((r) => second.once("exit", r));
+  for (const f of [ackFile2, `${ackFile2}.go`, `${ackFile2}.go2`]) fs.rmSync(f, { force: true });
 
   // Shortcuts already on those keys are left alone.
   hub.webContents.send("zubridge:state-update", { updateId: "keys3", state: { prefs: { user: { shortcuts: { 131: "ptt", 130: "popo", "59+63": "lens", 53: "dismiss" } } } } });
