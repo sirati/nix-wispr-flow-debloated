@@ -137,7 +137,12 @@ const HUB_SOUNDS = {
   "media:playDictationStopSound": "stop",
   "media:playAchievementSound": "achievement",
 };
-const STATUS_DROP = new Set(["status:monitorChanged", "notification:clear", "zubridge:dispatch-ack", "helper:appInfoUpdate"]);
+const STATUS_DROP = new Set([
+  "status:monitorChanged", "notification:clear", "zubridge:dispatch-ack", "helper:appInfoUpdate",
+  // 1.6.1865+: main asks the status page whether it needs the full transparent
+  // window on every dictation; without a page, there is nothing to report.
+  "status:requestContentVisibilityReport",
+]);
 // Store changes that may make the status window show something. Feature flag
 // cache updates and notetaker quota are excluded so flag names containing
 // "nudge"/"reminder"/"quota" never wake a renderer.

@@ -81,10 +81,12 @@ app.whenReady().then(async () => {
   await wait(300);
   check([status, hub, menu].every((w) => acks.get(w.webContents.id) === 3), `every virtual window acknowledged 3 updates (${[...acks.values()]})`);
 
-  // Background Hub notifications and non-actionable store updates never wake a renderer.
+  // Background Hub notifications, 1.6.1865+ status visibility probes, and
+  // non-actionable store updates never wake a renderer.
   hub.webContents.send("zoomImport:runChanged", { runId: "r1" });
   hub.webContents.send("media:audioInterruption", { interruptionType: "began" });
   hub.webContents.send("auth:refresh");
+  status.webContents.send("status:requestContentVisibilityReport", { generation: 1 });
   status.webContents.send("zubridge:state-update", {
     updateId: "bg-flags-1",
     state: {
