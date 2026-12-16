@@ -122,22 +122,27 @@ const roleOf = (opts) => {
 // never fires without a load; they are only created when needed anyway.
 const LAZY_ROLES = new Set(["status", "hub", "contextMenu", "scratchpad", "meeting_recorder", "feature_tour", "overlay"]);
 
-// Messages to a renderer-less window that need no page.
-const HUB_DROP = new Set([
-  "status:dictationStatus", "hub:hidden", "hub:shown", "history:needsUpdate", "media:initialize",
-  "meetingRecorder:weeklyQuotaUpdated", "zubridge:dispatch-ack", "dictation:audioSetup",
-  // macOS, one-way updates for the Hub's own recorder (focused app, whether
-  // playing media can be paused), which does not run here.
-  "helper:appInfoUpdate", "media:isPlaying",
-]);
+// Messages that genuinely need a hidden Hub renderer (meeting capture,
+// extension audio, or explicit Hub UI opens). Everything else (zoomImport,
+// media:audioInterruption, auth:refresh, dictation:micPreOpen, status/history
+// updates, etc.) is dropped while the Hub has no renderer so background
+// updates never spin up Chromium.
+const HUB_WAKE = [
+  /^media:(start|pin|restart)Meeting/,
+  /^media:(start|play)ExtensionAudio/,
+  /^hub:(open|showToast|retryTranscriptInHistory)/,
+];
 const HUB_SOUNDS = {
   "media:playDictationStartSound": "start",
   "media:playDictationStopSound": "stop",
   "media:playAchievementSound": "achievement",
 };
 const STATUS_DROP = new Set(["status:monitorChanged", "notification:clear", "zubridge:dispatch-ack", "helper:appInfoUpdate"]);
-// Store changes that may make the status window show something.
-const STATUS_WAKE_KEYS = [/^remoteNotifications\.new/, /^remoteNotifications\.unreadCount/, /^subscription\.(tier|daysLeft|gracePeriodEndsAt)/, /[Ll]imit|[Qq]uota|[Nn]udge|[Rr]eminder/];
+// Store changes that may make the status window show something. Feature flag
+// cache updates and notetaker quota are excluded so flag names containing
+// "nudge"/"reminder"/"quota" never wake a renderer.
+const STATUS_WAKE_KEYS = [/^remoteNotifications\.new/, /^remoteNotifications\.unreadCount/, /^subscription\.(tier|daysLeft|gracePeriodEndsAt)$/, /[Ll]imit|[Qq]uota|[Nn]udge|[Rr]eminder/];
+const STATUS_WAKE_IGNORE = [/^featureFlagCache\./, /^prefs\.user\.notetakerQuota\b/];
 
 // Status-window messages the Rust bar follows (see daemon/src/bar.rs), as
 // daemon commands; null for anything else.
@@ -389,25 +394,26 @@ function patchWisprBundle(source) {
   const notices = module("sendVoidDictationNotification");
   const body = source.slice(notices.start, notices.end);
   // 1.6.1337 added a third (granola-blocked) argument and extra fields after
-  // `body` in this object. Match the stable VoidDictation spread/body prefix
-  // and append our fields there, so both the old and new shapes keep working.
-  const notification = /\{\.\.\.(\w+)\.L\[(\w+)\.Eg\.VoidDictation\],body:(\w+)(?=,|\})/g;
+  // `body` in this object; 1.6.1865 added a fourth (linuxPasteReason) argument
+  // and renamed the export from `.L` to `.Lm`. Match the stable VoidDictation
+  // spread/body prefix and append our fields there so all shapes keep working.
+  const notification = /\{\.\.\.(\w+)\.Lm?\[(\w+)\.Eg\.VoidDictation\],body:(\w+)(?=,|\})/g;
   const signature = new RegExp(String.raw`${notices.name}=\(([^)]*)\)=>\{`);
   const signatureMatch = signature.exec(body);
   if (!signatureMatch || [...body.matchAll(notification)].length !== 1) throw new Error("unsupported Wispr copy notification");
   const originalParams = signatureMatch[1].split(",").map((param) => param.trim()).filter(Boolean);
-  const hasGranolaArgument = originalParams.length >= 3;
+  const padArgs = "void 0,".repeat(Math.max(0, originalParams.length - 1));
   const extraParams = ",__wisprDictationUUID,__wisprDictationSubmit";
-  const normaliseArgs = hasGranolaArgument
-    ? `if(typeof ${originalParams[2].split("=")[0]}==="string"&&typeof __wisprDictationUUID==="boolean"){__wisprDictationSubmit=__wisprDictationUUID;__wisprDictationUUID=${originalParams[2].split("=")[0]};${originalParams[2].split("=")[0]}=false;}`
-    : "";
   const patchedNotice = body
-    .replace(signature, `${notices.name}=(${signatureMatch[1]}${extraParams})=>{${normaliseArgs}`)
-    .replace(notification, (value) => value + ",callbackOperationId:__wisprDictationUUID??globalThis.wisprHeadlessPasteUUID?.(),dictationSubmit:!!__wisprDictationSubmit");
+    .replace(signature, `${notices.name}=(${signatureMatch[1]}${extraParams})=>{`)
+    .replace(notification, (value) => value + ",callbackOperationId:__wisprDictationUUID??globalThis.wisprHeadlessPasteUUID?.(),dictationSubmit:!!__wisprDictationSubmit")
+    + `;globalThis.wisprHeadlessVoidDictation=${notices.name};`;
   source = source.slice(0, notices.start) + patchedNotice + source.slice(notices.end);
   // Only this pre-helper call belongs to the final dictation. Extension API
   // pastes must not inherit whichever dictation happened most recently.
-  const voidCall = /(\w+)\.ZZ\.textboxContents\.couldNotGetTextBoxInfo\|\|!\1\.ZZ\.textboxContents\.isEditable\)&&[^;]{0,200}?\(\(0,(\w+)\.sendVoidDictationNotification\)\((\w+)\)/g;
+  // 1.6.1337 calls sendVoidDictationNotification(u); 1.6.1865 calls a wrapper
+  // (0,wn.Wi)(u,"no_textbox").
+  const voidCall = /(\w+)\.ZZ\.textboxContents\.couldNotGetTextBoxInfo\|\|!\1\.ZZ\.textboxContents\.isEditable\)&&[^;]{0,200}?(\(0,\w+\.(?:sendVoidDictationNotification|\w+)\)\(\w+(?:,"no_textbox")?\))/g;
   const guards = [...source.matchAll(voidCall)];
   const formatter = /async function \w+\(\w+\)\{(?=const\{transcriptionResult:(\w+),)/g;
   const formatted = /return\{textToPaste:(\w+),formatterReturnedEmpty:\w+,statusOverride:\w+,didSubstitution:\w+,shouldPressEnterAfterPaste:(\w+)/g;
@@ -415,16 +421,16 @@ function patchWisprBundle(source) {
   if (guards.length !== 1 || formatters.length !== 1 || [...source.matchAll(formatted)].length !== 1) throw new Error("unsupported Wispr pre-helper copy guard");
   // This guard runs before Wispr interprets the spoken Enter command. Defer
   // its notice until formatting finishes so both the text and intent agree.
-  const [, copyState, copyModule] = guards[0];
+  const [, copyState] = guards[0];
   source = source.replace(formatter, "$&let __wisprDeferredCopy=false;");
-  source = source.replace(voidCall, (call, state, module, text) => call.replace(`(0,${module}.sendVoidDictationNotification)(${text})`, "__wisprDeferredCopy=true"));
+  source = source.replace(voidCall, (call, _state, inner) => call.replace(inner, "__wisprDeferredCopy=true"));
   source = source.replace(formatted, (value, text, submit) => {
     // Wispr also labels successful zero-word results raw_transcript. Its
     // Empty status and formatterReturnedEmpty flag do not cover that case.
     // Network/model errors must retain Retry; submit-only commands retain
     // their Enter intent rather than becoming no-speech cancellations.
     const noWords = `["empty","raw_transcript","formatted","fallback"].includes(${formatters[0][1]}.status)&&!${submit}&&!String(${text}??"").trim()&&globalThis.wisprHeadlessEmpty?.(${copyState}.ZZ.uuid);`;
-    return `${noWords}__wisprDeferredCopy&&(0,${copyModule}.sendVoidDictationNotification)(${text},void 0,${copyState}.ZZ.uuid,${submit});${value}`;
+    return `${noWords}__wisprDeferredCopy&&globalThis.wisprHeadlessVoidDictation?.(${text},${padArgs}${copyState}.ZZ.uuid,${submit});${value}`;
   });
   // Empty dictations bypass both paste paths. Observe Wispr's terminal
   // no-output branch itself, before its generic idle status loses the UUID.
@@ -436,11 +442,11 @@ function patchWisprBundle(source) {
   const noAudio = /return (?=\w+\(\)\.warn\("No audio data received, skipping recording done"\))/g;
   if ([...source.matchAll(noAudio)].length !== 1) throw new Error("unsupported Wispr no-audio result");
   source = source.replace(noAudio, `return globalThis.wisprHeadlessEmpty?.(${copyState}.ZZ.uuid),`);
-  const paste = /(\w+)=\((\w+),(\w+),(\w+),(\w+)\)=>\{\w+\.RA\.lastTranscriptionStatus=\w+/.exec(source);
+  const paste = /(\w+)=\((\w+),(\w+),(\w+),(\w+)(?:,[\w$]+)*\)=>\{\w+\.RA\.lastTranscriptionStatus=\w+/.exec(source);
   if (!paste) throw new Error("unsupported Wispr final paste");
   const owner = paste[4], uuid = paste[5];
   const pasteBody = source.slice(paste.index, paste.index + 4000);
-  const pasteState = /app: \$\{(\w+)\.ZZ\.appName\}/.exec(pasteBody)?.[1];
+  const pasteState = /app: \$\{(\w+)\.ZZ\.(?:appName|appBundleID)\}/.exec(pasteBody)?.[1];
   if (!pasteState) throw new Error("unsupported Wispr paste submit intent");
   const submit = `${pasteState}.ZZ.shouldPressEnterAfterPaste`;
   const correlation = `${uuid}?{transcriptEntityUuid:${uuid}}:void 0`;
@@ -448,7 +454,7 @@ function patchWisprBundle(source) {
   // Wispr validates logAttributes as a string-to-string map before writing
   // to the helper. A boolean here rejects the entire paste request.
   source = source.replace(correlation, `${uuid}?{transcriptEntityUuid:${uuid},dictationSubmit:String(!!${submit})}:"dictation"===${owner}.kind?{transcriptEntityUuid:${owner}.transcriptEntityUUID,dictationSubmit:String(!!${submit})}:void 0`);
-  const pasteModuleStart = source.search(/\w+=\(\w+,\w+,\w+,\w+\)=>\{\w+\.RA\.lastTranscriptionStatus=\w+/);
+  const pasteModuleStart = source.search(/\w+=\(\w+,\w+,\w+,\w+(?:,[\w$]+)*\)=>\{\w+\.RA\.lastTranscriptionStatus=\w+/);
   const pasteModuleEnd = /\},\d+\(e,t,n\)\{/.exec(source.slice(pasteModuleStart));
   if (!pasteModuleEnd) throw new Error("unsupported Wispr paste module boundary");
   const pasteEnd = pasteModuleStart + pasteModuleEnd.index;
@@ -1226,7 +1232,11 @@ function build(electron) {
           this.lastState = a.state;
           updateBar(a.state);
           const prev = this.prevState;
-          if (changed.some((p) => STATUS_WAKE_KEYS.some((re) => re.test(p)) && valueAt(prev, p) != null)) {
+          if (changed.some((p) => {
+            if (STATUS_WAKE_IGNORE.some((re) => re.test(p))) return false;
+            if (p === "subscription.daysLeft" && a.state.subscription?.isSubscribed) return false;
+            return STATUS_WAKE_KEYS.some((re) => re.test(p)) && valueAt(prev, p) != null;
+          })) {
             trace({ ev: "wake.state", win: "status", keys: changed.slice(0, 10) });
             this.materialize("store change");
           }
@@ -1256,8 +1266,7 @@ function build(electron) {
           daemon.send({ op: "sound", name: HUB_SOUNDS[ch] });
           return true;
         }
-        if (HUB_DROP.has(ch)) return true;
-        return false;
+        return !HUB_WAKE.some((re) => re.test(ch));
       }
       if (this.role === "status") {
         if (ch === "status:dictationStatus" && a === "initializing") trace({ ev: "rec.initializing", sinceKey: lastKeyAt ? Date.now() - lastKeyAt : null });
@@ -1334,9 +1343,12 @@ function build(electron) {
 
   class ShimWindow extends BrowserWindow {
     constructor(opts) {
+      const role = roleOf(opts);
+      if (role && LAZY_ROLES.has(role) && headless && opts && opts.show === false) {
+        opts = { ...opts, paintWhenInitiallyHidden: false };
+      }
       super(opts);
       const wc = this.webContents;
-      const role = roleOf(opts);
       trace({ ev: "win.new", id: wc.id, role, title: opts?.title });
       if (!role || !LAZY_ROLES.has(role) || !headless) return;
       const lazy = new Lazy(this, role);
@@ -1383,7 +1395,7 @@ function build(electron) {
           if (headless && !lazy.materialized) {
             if (lazy.route(ch, args)) return;
             if (lazy.queue.length < 500) lazy.queue.push([ch, args]);
-            trace({ ev: "wake.msg", win: role, ch });
+            trace({ ev: "wake.msg", win: role, ch, ...(ch === "notification:show" && args[0] ? { noticeType: args[0].type, variant: args[0].variant } : {}) });
             lazy.materialize(ch);
             return;
           }

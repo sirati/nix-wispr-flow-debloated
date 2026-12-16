@@ -15,7 +15,7 @@ let
     owner = "wispr-flow-linux";
     repo = "helper";
     rev = pin;
-    hash = "sha256-6yImRj0KCgoj6TCnIKSY94jF84ZGF2oz4CKpiBuJIJU=";
+    hash = "sha256-Ym8cY1Yab4mznez3A1E4tWvhzigzXGKFRmTPrvUVq8g=";
   };
 in
 rustPlatform.buildRustPackage {

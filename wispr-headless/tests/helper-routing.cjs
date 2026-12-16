@@ -198,21 +198,22 @@ for (const bundle of (process.env.WISPR_TEST_BUNDLES ?? "").split(":").filter(Bo
     // Newer Wispr releases append notification fields after `body`; the
     // shim's injected fields remain a stable prefix, so close that prefix for
     // the isolated serializer assertion below.
-    const payload = /\{\.\.\.(\w+)\.L\[(\w+)\.Eg\.VoidDictation\],body:(\w+),callbackOperationId:__wisprDictationUUID\?\?globalThis\.wisprHeadlessPasteUUID\?\.\(\),dictationSubmit:!!__wisprDictationSubmit/.exec(patched);
+    const payload = /\{\.\.\.(\w+)\.(Lm?)\[(\w+)\.Eg\.VoidDictation\],body:(\w+),callbackOperationId:__wisprDictationUUID\?\?globalThis\.wisprHeadlessPasteUUID\?\.\(\),dictationSubmit:!!__wisprDictationSubmit/.exec(patched);
     assert.ok(payload, "the copy message carries the exact originating UUID");
     const payloadObject = `${payload[0]}}`;
-    const env = { [payload[1]]: { L: { VoidDictation: { component: "voidDictation" } } }, [payload[2]]: { Eg: { VoidDictation: "VoidDictation" } }, [payload[3]]: "completed text", __wisprDictationUUID: "original-session", __wisprDictationSubmit: true };
+    const env = { [payload[1]]: { [payload[2]]: { VoidDictation: { component: "voidDictation" } } }, [payload[3]]: { Eg: { VoidDictation: "VoidDictation" } }, [payload[4]]: "completed text", __wisprDictationUUID: "original-session", __wisprDictationSubmit: true };
     const notice = vm.runInNewContext(`(${payloadObject})`, env);
     assert.equal(notice.callbackOperationId, "original-session");
     assert.equal(notice.body, "completed text");
     assert.equal(notice.dictationSubmit, true);
     env.__wisprDictationUUID = undefined;
     assert.equal(vm.runInNewContext(`(${payloadObject})`, env).callbackOperationId, undefined, "unrelated extension pastes cannot reuse a dictation session");
-    const deferred = /__wisprDeferredCopy&&\(0,(\w+)\.sendVoidDictationNotification\)\((\w+),void 0,(\w+)\.ZZ\.uuid,(\w+)\)/.exec(patched);
+    const deferred = /__wisprDeferredCopy&&globalThis\.wisprHeadlessVoidDictation\?\.\((\w+),((?:void 0,)*)(\w+)\.ZZ\.uuid,(\w+)\)/.exec(patched);
     assert.ok(deferred, "pre-helper copy waits for Wispr's final formatted text and Enter decision");
     let copied;
-    vm.runInNewContext(deferred[0], { __wisprDeferredCopy: true, [deferred[1]]: { sendVoidDictationNotification(...args) { copied = args; } }, [deferred[2]]: "completed text", [deferred[3]]: { ZZ: { uuid: "original-session", shouldPressEnterAfterPaste: false } }, [deferred[4]]: true });
-    assert.deepEqual(copied, ["completed text", undefined, "original-session", true], "copy uses the just-computed decision before Wispr updates its shared state");
+    vm.runInNewContext(deferred[0], { __wisprDeferredCopy: true, wisprHeadlessVoidDictation(...args) { copied = args; }, [deferred[1]]: "completed text", [deferred[3]]: { ZZ: { uuid: "original-session", shouldPressEnterAfterPaste: false } }, [deferred[4]]: true });
+    assert.equal(copied[0], "completed text", "copy uses the just-computed text");
+    assert.deepEqual(copied.slice(-2), ["original-session", true], "copy uses the just-computed decision before Wispr updates its shared state");
     // Use Wispr's real generated serializer, which rejects non-string values
     // in logAttributes before anything can reach the helper or paste hook.
     const converter = /class (\w+)\{static toHelperAPI\(/.exec(patched);

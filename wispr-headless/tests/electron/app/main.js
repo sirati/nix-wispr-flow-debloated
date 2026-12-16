@@ -81,6 +81,27 @@ app.whenReady().then(async () => {
   await wait(300);
   check([status, hub, menu].every((w) => acks.get(w.webContents.id) === 3), `every virtual window acknowledged 3 updates (${[...acks.values()]})`);
 
+  // Background Hub notifications and non-actionable store updates never wake a renderer.
+  hub.webContents.send("zoomImport:runChanged", { runId: "r1" });
+  hub.webContents.send("media:audioInterruption", { interruptionType: "began" });
+  hub.webContents.send("auth:refresh");
+  status.webContents.send("zubridge:state-update", {
+    updateId: "bg-flags-1",
+    state: {
+      prefs: { user: { hideFlowBarPermanently: false, notetakerQuota: 1 } },
+      featureFlagCache: { "notes-app-dictation-notetaker-nudge": { variant: "a" } },
+    },
+  });
+  status.webContents.send("zubridge:state-update", {
+    updateId: "bg-flags-2",
+    state: {
+      prefs: { user: { hideFlowBarPermanently: false, notetakerQuota: 2 } },
+      featureFlagCache: { "notes-app-dictation-notetaker-nudge": { variant: "b" } },
+    },
+  });
+  await wait(400);
+  check(renderers() === 0, "background Hub messages, feature flags, and notetakerQuota keep Chromium unloaded");
+
   // First-time store data does not load the status page, and the resting
   // bar is on by Wispr's rule.
   const withSubscription = (id, daysLeft) => ({
@@ -88,8 +109,14 @@ app.whenReady().then(async () => {
     state: { prefs: { user: { hideFlowBarPermanently: false } }, subscription: { daysLeft } },
   });
   status.webContents.send("zubridge:state-update", withSubscription("s1", 5));
-  await wait(800);
+  await wait(400);
   check(renderers() === 0, "first-time store data does not load the status page");
+  status.webContents.send("zubridge:state-update", {
+    updateId: "s1-sub",
+    state: { prefs: { user: { hideFlowBarPermanently: false } }, subscription: { daysLeft: 4, isSubscribed: true } },
+  });
+  await wait(400);
+  check(renderers() === 0, "paid subscription daysLeft changes do not load the status page");
 
   // Nix pins the version: update checks always find nothing.
   const { autoUpdater } = require("electron");
@@ -315,7 +342,7 @@ app.whenReady().then(async () => {
   await until("status stopped again", () => status.webContents.isCrashed(), Number(process.env.WISPR_HEADLESS_TEST_IDLE_MS) + 4_000);
   check(status.webContents.isCrashed(), "status stops when only the resting bar is drawn");
   loaded.length = 0;
-  status.webContents.send("zubridge:state-update", withSubscription("s2", 4));
+  status.webContents.send("zubridge:state-update", withSubscription("s2", 3));
   await until("woken by store", () => loaded.includes("status"), 5_000);
   check(loaded.includes("status"), "a changed subscription value loads the status page");
 

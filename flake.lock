@@ -29,17 +29,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1793189970,
-        "narHash": "sha256-QO19JA+//I3J7UbLD7uiY9tee0hkDt/U2cl4B5m4QrQ=",
+        "lastModified": 1797267720,
+        "narHash": "sha256-bZ7l6Hvt2cx8g04GdV72lYi6O4JuKe5BU14bdRUVumI=",
         "owner": "wispr-flow-linux",
         "repo": "wispr-flow-linux",
-        "rev": "8866a1785300d1370e2aa6b06af05ee713988dcd",
+        "rev": "cd491a1d642c6156c8e6e84b4cb7d21449ffe28b",
         "type": "github"
       },
       "original": {
         "owner": "wispr-flow-linux",
         "repo": "wispr-flow-linux",
-        "rev": "8866a1785300d1370e2aa6b06af05ee713988dcd",
+        "rev": "cd491a1d642c6156c8e6e84b4cb7d21449ffe28b",
         "type": "github"
       }
     }

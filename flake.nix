@@ -9,7 +9,7 @@
     # installer pin and patch scripts must match the rev, so bump the rev
     # deliberately and rebuild before switching.
     wispr-flow-linux = {
-      url = "github:wispr-flow-linux/wispr-flow-linux/8866a1785300d1370e2aa6b06af05ee713988dcd";
+      url = "github:wispr-flow-linux/wispr-flow-linux/cd491a1d642c6156c8e6e84b4cb7d21449ffe28b";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

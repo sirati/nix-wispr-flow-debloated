@@ -190,11 +190,11 @@ let
       }
     )
   );
-  version = "1.6.1337";
+  version = "1.6.1865";
   release = native.fetchurl {
     name = "wispr-flow-darwin-arm64-${version}.zip";
     url = "https://dl.wisprflow.com/wispr-flow/darwin/arm64/Wispr%20Flow-darwin-arm64-${version}.zip";
-    hash = "sha256-r7o4c6DKONul7xYA4NPJnlq98b+cUWBCjOwsuzXABXM=";
+    hash = "sha256-pXW9Zo8KGoF1K4dEBv8eJwQfKoW3897HgZLFUnuEzYY=";
   };
 
   # From the binary cache; the build machine only downloads it.
