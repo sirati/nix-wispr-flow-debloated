@@ -45,6 +45,8 @@ globalThis.wisprHeadlessObserveDaemonEvent = (event) => daemonEvents.push(event)
 let started = null;
 let done = null;
 let gone = 0;
+let childGone = 0;
+app.on("child-process-gone", () => childGone++);
 
 ipcMain.on("test:got", (_e, a) => got.push(a));
 ipcMain.on("test:loaded", (_e, a) => loaded.push(a.role));
@@ -323,6 +325,9 @@ app.whenReady().then(async () => {
   hub.hide();
   await until("hub stopped", () => renderers() === 0, Number(process.env.WISPR_HEADLESS_TEST_IDLE_MS) + 4_000);
   check(renderers() === 0, "hub renderer stopped after it was hidden");
+  await until("gpu reaped", () => !app.getAppMetrics().some((m) => m.type === "GPU"), 3_000);
+  check(!app.getAppMetrics().some((m) => m.type === "GPU"), "GPU process is reaped once no renderer is loaded");
+  check(childGone === 0, `the app saw no child-process-gone (${childGone})`);
 
   // A message the shim does not handle wakes the Hub and is delivered.
   hub.webContents.send("media:startMeetingMicCapture", { sessionId: "m", phase: "start" });

@@ -757,6 +757,7 @@ function build(electron) {
     // Without the recorder, Wispr's own windows have to do the work.
     if (!headless) return;
     headless = false;
+    cancelHelperReap();
     trace({ ev: "fallback", why: "daemon exited" });
     for (const lazy of windows.values()) lazy.materialize("fallback");
   });
@@ -764,6 +765,71 @@ function build(electron) {
     headless = false;
     trace({ ev: "fallback", why: "no daemon" });
   }
+  if (headless) {
+    // Allow reaping the GPU process whenever no renderer is loaded without
+    // hitting Chromium's crash limit or permanently disabling GPU acceleration.
+    try { electron.app.commandLine.appendSwitch("disable-gpu-process-crash-limit"); } catch {}
+  }
+
+  // Helper processes (GPU, AudioService, VideoCaptureService) stay alive after
+  // the last renderer exits and hold Metal/compositor RAM and VRAM. Reap them
+  // once no renderer is loaded and hide the resulting child-process-gone from
+  // Wispr's GPU crash guard and Sentry; Chromium restarts them on demand.
+  const HELPER_REAP_MS = 500;
+  const killingHelpers = new Map(); // tag -> expiry timestamp
+  let helperReapTimer = null;
+  const helperTag = (type, service) => {
+    if (type === "GPU") return "GPU";
+    const s = String(service || "");
+    if (type === "Utility" && /audio/i.test(s)) return "Utility:audio";
+    if (type === "Utility" && /video[_ ]?capture/i.test(s)) return "Utility:video_capture";
+    return null;
+  };
+  const cancelHelperReap = () => {
+    if (helperReapTimer) clearTimeout(helperReapTimer);
+    helperReapTimer = null;
+  };
+  const anyWindowLoaded = () => {
+    for (const lazy of windows.values()) if (lazy.materialized || lazy.loading) return true;
+    for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed() && !windows.has(win.webContents.id)) return true;
+    return false;
+  };
+  const reapIdleHelpers = () => {
+    helperReapTimer = null;
+    if (!headless || anyWindowLoaded()) return;
+    let metrics;
+    try { metrics = electron.app.getAppMetrics(); } catch { return; }
+    const now = Date.now();
+    for (const m of metrics) {
+      if (!m || m.pid <= 0 || m.pid === process.pid) continue;
+      const service = m.serviceName || m.name || "";
+      const tag = helperTag(m.type, service);
+      if (!tag) continue;
+      killingHelpers.set(tag, now + 5_000);
+      trace({ ev: "helper.reap", type: m.type, service, pid: m.pid });
+      try { process.kill(m.pid, "SIGKILL"); } catch {}
+    }
+  };
+  const scheduleHelperReap = () => {
+    cancelHelperReap();
+    if (!headless || anyWindowLoaded()) return;
+    helperReapTimer = setTimeout(reapIdleHelpers, HELPER_REAP_MS);
+    helperReapTimer.unref?.();
+  };
+  const realAppEmit = electron.app.emit.bind(electron.app);
+  electron.app.emit = (name, ...args) => {
+    if (name === "child-process-gone") {
+      const details = args[1];
+      const tag = helperTag(details?.type, details?.serviceName || details?.name);
+      const now = Date.now();
+      for (const [k, exp] of killingHelpers) if (exp < now) killingHelpers.delete(k);
+      if (tag && killingHelpers.has(tag)) {
+        killingHelpers.delete(tag);
+        return false;
+      }
+    }
+    return realAppEmit(name, ...args);
+  };
 
   const brokerPastes = createPasteRouter((message) => daemon.send(message), () => Boolean(daemon?.alive));
   const cloudRetry = createCloudRetry((message) => {
@@ -1149,6 +1215,7 @@ function build(electron) {
       if (this.materialized || this.win.isDestroyed()) return this.loading ?? Promise.resolve();
       this.materialized = true;
       this.cancelIdle();
+      cancelHelperReap();
       trace({ ev: "materialize", win: this.role, why });
       if (!this.load) {
         if (this.role === "status") daemon?.send({ op: "pill", enabled: false });
@@ -1198,6 +1265,7 @@ function build(electron) {
         try { process.kill(pid, "SIGKILL"); } catch {}
       }
       if (this.role === "status") daemon?.send({ op: "pill", enabled: true });
+      scheduleHelperReap();
     }
 
     scheduleIdle(ms, why) {
@@ -1355,7 +1423,13 @@ function build(electron) {
       super(opts);
       const wc = this.webContents;
       trace({ ev: "win.new", id: wc.id, role, title: opts?.title });
-      if (!role || !LAZY_ROLES.has(role) || !headless) return;
+      if (!role || !LAZY_ROLES.has(role) || !headless) {
+        if (headless) {
+          cancelHelperReap();
+          wc.once("destroyed", () => scheduleHelperReap());
+        }
+        return;
+      }
       const lazy = new Lazy(this, role);
       lazy.realWin = BrowserWindow.prototype;
       windows.set(wc.id, lazy);
@@ -1434,6 +1508,7 @@ function build(electron) {
     for (const ch of ["perms:complete", "helper:startTextboxMonitoring", "history:initializeStatistics", "hub:opened"]) emitFrom(lazy, ch, undefined);
     emitFrom(lazy, "dictation:opusEncoderSupport", { supported: false });
     trace({ ev: "virtualHub.ready" });
+    scheduleHelperReap();
   }
 
   ipcMain.emit = (ch, e, ...args) => {
