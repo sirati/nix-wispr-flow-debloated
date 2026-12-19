@@ -110,6 +110,13 @@ server dies. wispr-headless logs what it does, without what was said, to
 `~/Library/Logs/wispr-headless.log` on macOS and
 `$XDG_STATE_HOME/wispr-headless/log` on Linux (1 MB, then one older file).
 
+Hover over the resting bar for 200 ms to choose a hands-free recording.
+The black bubble shows a white microphone for Wispr alone. With local
+recognition configured, click the green microphone on the left for local
+or the red one on the right for Wispr. Clicking before expansion starts
+Wispr. When Wispr announces a microphone change, the device name appears
+above the live waveform and recording buttons.
+
 Recording and processing are independent. When Wispr is busy, the next
 cloud dictation records immediately and keeps its audio in memory. The
 daemon sends that audio to Wispr as soon as the previous invocation finishes,

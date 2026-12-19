@@ -221,6 +221,8 @@ pub enum PillCommand {
     /// Whether Wispr shows its resting bar (its hideFlowBarPermanently and
     /// snooze preferences).
     RestingBar(bool),
+    LocalAvailable(bool),
+    MicNotice(String),
     /// Show a notification: title, button labels, timeout, and whether it
     /// is a local dictation's (drawn in its fill).
     Notify {
@@ -243,9 +245,16 @@ pub enum PillCommand {
 
 #[derive(Clone)]
 pub enum RetryStatus {
-    Waiting { attempt: u32, at: Instant },
-    Running { attempt: u32 },
-    Finished { attempt: u32 },
+    Waiting {
+        attempt: u32,
+        at: Instant,
+    },
+    Running {
+        attempt: u32,
+    },
+    Finished {
+        attempt: u32,
+    },
     /// Wispr never started it; only the local model can still take it.
     Unanswered,
 }
@@ -392,6 +401,10 @@ pub struct BarState {
     indicator: Indicator,
     notice: Option<Notice>,
     resting_bar: bool,
+    local_available: bool,
+    hover_since: Option<Instant>,
+    picker_width: Option<f64>,
+    mic_notice: String,
     enabled: bool,
     mic_active: bool,
     waving: bool,
@@ -420,6 +433,10 @@ impl Default for BarState {
             indicator: Indicator::Rest,
             notice: None,
             resting_bar: false,
+            local_available: false,
+            hover_since: None,
+            picker_width: None,
+            mic_notice: String::new(),
             enabled: true,
             mic_active: false,
             waving: false,
@@ -521,6 +538,8 @@ impl BarState {
                 }
             }
             PillCommand::Enabled(e) => self.enabled = e,
+            PillCommand::LocalAvailable(available) => self.local_available = available,
+            PillCommand::MicNotice(label) => self.mic_notice = label,
             PillCommand::RestingBar(r) => self.resting_bar = r,
             PillCommand::Notify {
                 title,
@@ -589,6 +608,15 @@ impl BarState {
         if y < 0. {
             return None;
         }
+        if self.shown == Mode::Resting {
+            let width = self.picker_width.unwrap_or(40.);
+            if x < 0. || x >= width {
+                return None;
+            }
+            if self.picker_width.is_some() && self.local_available && x < width / 2. {
+                return Some(BarEvent::Click("startLocal"));
+            }
+        }
         if self.shown == Mode::Notice {
             let n = self.notice.as_mut()?;
             if n.clicked.is_some() {
@@ -618,15 +646,45 @@ impl BarState {
         }
         let t = now.duration_since(self.start).as_secs_f64();
         let mode = self.mode(now);
+        let hover = pointer.filter(|&(x, y)| {
+            let (left, top) = self.main_origin;
+            let w = self.picker_width.unwrap_or(40.);
+            mode == Mode::Resting
+                && self.shown == Mode::Resting
+                && x >= left
+                && x < left + w
+                && y >= top
+                && y < top + if self.picker_width.is_some() { 36. } else { 8. }
+        });
+        if hover.is_none() {
+            self.hover_since = None;
+            self.picker_width = None;
+        } else if now.saturating_duration_since(*self.hover_since.get_or_insert(now))
+            >= Duration::from_millis(200)
+        {
+            self.picker_width = Some(if self.local_available { 80. } else { 48. });
+        }
         self.shown = mode;
         let mut shapes = Vec::new();
         let mut texts = Vec::new();
         let (size, animated) = match mode {
             Mode::Hidden => (mode.size(), false),
+            Mode::Resting if self.picker_width.is_some() => {
+                let w = self.picker_width.unwrap();
+                shapes.push(Shape::rect(0., 0., w, 36., 18., [0, 0, 0, 255]));
+                if self.local_available {
+                    shapes.push(Shape::rect(39.5, 9., 1., 18., 0.5, [60, 60, 62, 255]));
+                    microphone(21., 18., [74, 222, 128, 255], &mut shapes);
+                    microphone(59., 18., [255, 92, 92, 255], &mut shapes);
+                } else {
+                    microphone(24., 18., TEXT, &mut shapes);
+                }
+                ((w, 36.), false)
+            }
             Mode::Resting => {
                 let size = mode.size();
                 shapes.push(pill(size, self.fill(0x80), REST_OUTLINE, 1.0));
-                (size, false)
+                (size, hover.is_some())
             }
             Mode::Notice => match self.notice.as_mut() {
                 Some(n) => {
@@ -679,9 +737,42 @@ impl BarState {
         let row_width = |job: &Processing| {
             98.0 + if job.icon.is_some() { 26.0 } else { 0.0 } + if job.retry { 30.0 } else { 0.0 }
         };
-        let width = self.processing.iter().map(row_width).fold(size.0, f64::max);
+        // Keep the live waveform and its buttons anchored at the bottom.
+        let mic = if !self.mic_notice.is_empty()
+            && matches!(
+                mode,
+                Mode::Initializing | Mode::PushToTalk | Mode::HandsFree
+            ) {
+            let mut label = format!(
+                "Using {}",
+                self.mic_notice
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            let mut shortened = false;
+            while measure(&label, 13., false) > 204. && !label.is_empty() {
+                if shortened {
+                    label.pop();
+                }
+                if label.pop().is_none() {
+                    break;
+                }
+                label.push('…');
+                shortened = true;
+            }
+            Some((measure(&label, 13., false).ceil() + 32., label))
+        } else {
+            None
+        };
+        let width = self
+            .processing
+            .iter()
+            .map(row_width)
+            .fold(size.0, f64::max)
+            .max(mic.as_ref().map_or(0., |(w, _)| *w));
         let extra = if self.enabled {
-            self.processing.len() as f64 * 38.0
+            self.processing.len() as f64 * 38.0 + if mic.is_some() { 38. } else { 0. }
         } else {
             0.0
         };
@@ -699,6 +790,22 @@ impl BarState {
                 icon: icon.clone(),
                 x: self.main_origin.0 + 8.0,
                 y: extra + 6.0,
+            });
+        }
+        if let Some((w, label)) = mic {
+            let x = (width - w) / 2.;
+            let y = extra - 38.;
+            let bg = [0, 0, 0, 255];
+            shapes.push(Shape::rect(x, y, w, 30., 15., bg));
+            texts.push(Text {
+                x: x + 16.,
+                top: y + 6.,
+                line: 18.,
+                size: 13.,
+                bold: false,
+                color: TEXT,
+                bg,
+                text: label,
             });
         }
         self.retry_buttons.clear();
@@ -1058,8 +1165,43 @@ fn check_icon(cx: f64, cy: f64, size: f64, fill: [u8; 4], shapes: &mut Vec<Shape
 /// An exclamation mark (lucide circle-alert's lines, M12 8v4 and the dot at
 /// 12 16, taller), stroke 2.5.
 fn alert_icon(cx: f64, cy: f64, size: f64, fill: [u8; 4], shapes: &mut Vec<Shape>) {
-    shapes.push(icon_line(cx, cy, size, 2.5, (12.0, 4.0), (12.0, 14.0), fill));
-    shapes.push(icon_line(cx, cy, size, 2.5, (12.0, 19.0), (12.0, 19.5), fill));
+    shapes.push(icon_line(
+        cx,
+        cy,
+        size,
+        2.5,
+        (12.0, 4.0),
+        (12.0, 14.0),
+        fill,
+    ));
+    shapes.push(icon_line(
+        cx,
+        cy,
+        size,
+        2.5,
+        (12.0, 19.0),
+        (12.0, 19.5),
+        fill,
+    ));
+}
+
+fn microphone(cx: f64, cy: f64, color: [u8; 4], shapes: &mut Vec<Shape>) {
+    shapes.push(Shape::rect(cx - 3.5, cy - 10., 7., 12., 3.5, color));
+    let mut previous = (cx - 7., cy - 3.);
+    for i in 0..=16 {
+        let angle = std::f64::consts::PI * i as f64 / 16.;
+        let next = (cx - 7. * angle.cos(), cy - 2. + 7. * angle.sin());
+        shapes.push(Shape::line(previous, next, 1.7, color));
+        previous = next;
+    }
+    shapes.push(Shape::line(previous, (cx + 7., cy - 3.), 1.7, color));
+    shapes.push(Shape::line((cx, cy + 5.), (cx, cy + 9.), 1.7, color));
+    shapes.push(Shape::line(
+        (cx - 3., cy + 9.),
+        (cx + 3., cy + 9.),
+        1.7,
+        color,
+    ));
 }
 
 /// Round-capped clockwise retry arrow, shared with the local action button.
@@ -1138,6 +1280,67 @@ pub fn over(top: [u8; 4], bottom: [u8; 4]) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hover_opens_only_on_the_resting_bar_and_routes_the_selected_microphone() {
+        for local in [false, true] {
+            let mut s = state();
+            s.apply(PillCommand::LocalAvailable(local));
+            let now = Instant::now();
+            let at = |ms| now + Duration::from_millis(ms);
+            s.frame(now, &measure, None);
+            let point = Some((20., 4.));
+            s.frame(now, &measure, point);
+            assert_eq!(s.frame(at(199), &measure, point).size, (40., 8.));
+            s.frame(at(200), &measure, None);
+            s.frame(at(210), &measure, point);
+            assert_eq!(s.frame(at(409), &measure, point).size, (40., 8.));
+            let frame = s.frame(at(410), &measure, point);
+            assert_eq!(frame.size, (if local { 80. } else { 48. }, 36.));
+            assert_eq!(frame.shapes[0].fill, [0, 0, 0, 255]);
+            assert_eq!(
+                s.click(21., 18.),
+                Some(BarEvent::Click(if local { "startLocal" } else { "start" }))
+            );
+            if local {
+                assert_eq!(s.click(59., 18.), Some(BarEvent::Click("start")));
+            }
+            assert_eq!(s.frame(at(430), &measure, None).size, (40., 8.));
+        }
+    }
+
+    #[test]
+    fn microphone_notice_preserves_recording_controls_and_waveform() {
+        let mut s = state();
+        s.apply(PillCommand::Popo);
+        s.apply(PillCommand::Mic(true));
+        s.apply(PillCommand::Level(1.));
+        s.apply(PillCommand::MicNotice(
+            "A very long microphone name with 日本語 characters".into(),
+        ));
+        let f = s.frame(Instant::now() + Duration::from_millis(250), &measure, None);
+        assert_eq!(f.mode, Mode::HandsFree);
+        assert!(f.animated && f.size.0 <= 236.);
+        assert!(f.texts[0].text.ends_with('…'));
+        assert!(f
+            .shapes
+            .iter()
+            .any(|a| a.cy > 38. && a.w == wave::BAR_WIDTH && a.h > 2.));
+        assert_eq!(
+            s.click(f.size.0 / 2. - 37., 53.),
+            Some(BarEvent::Click("cancel"))
+        );
+        assert_eq!(
+            s.click(f.size.0 / 2. + 37., 53.),
+            Some(BarEvent::Click("stop"))
+        );
+        s.apply(PillCommand::MicNotice(String::new()));
+        assert_eq!(
+            s.frame(Instant::now() + Duration::from_millis(300), &measure, None)
+                .size,
+            HANDS_FREE
+        );
+    }
+
     fn retry_test_icon() -> std::sync::Arc<crate::icon::Icon> {
         std::sync::Arc::new(crate::icon::Icon::load("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='18' height='18'><rect width='18' height='18' rx='4' fill='%233b82f6'/><path d='M4 5h10v2h-4v7H8V7H4z' fill='white'/></svg>").unwrap())
     }
@@ -1311,6 +1514,27 @@ mod tests {
         })
         .unwrap();
         capture("cancel");
+        tx.send(PillCommand::NotifyClear).unwrap();
+        tx.send(PillCommand::RestingBar(true)).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(std::process::Command::new("xdotool")
+            .args(["mousemove", "640", &(800 - 14 * scale).to_string()])
+            .status()
+            .unwrap()
+            .success());
+        std::thread::sleep(Duration::from_millis(300));
+        capture("single-mic");
+        tx.send(PillCommand::LocalAvailable(true)).unwrap();
+        capture("dual-mic");
+        tx.send(PillCommand::Popo).unwrap();
+        tx.send(PillCommand::Mic(true)).unwrap();
+        tx.send(PillCommand::Level(0.9)).unwrap();
+        tx.send(PillCommand::MicNotice("MacBook Neo Microphone".into()))
+            .unwrap();
+        capture("mic-notice");
+        tx.send(PillCommand::MicNotice(String::new())).unwrap();
+        tx.send(PillCommand::Status("idle".into())).unwrap();
+        tx.send(PillCommand::RestingBar(false)).unwrap();
         tx.send(PillCommand::NotifyClear).unwrap();
         let job = |id, retry_status, icon, retry| Processing {
             id,

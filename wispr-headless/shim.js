@@ -854,6 +854,26 @@ function build(electron) {
     done(result);
   });
 
+  // The mini mic notice shares the recording UI. Keep the waveform live
+  // and acknowledge expiry just as the status renderer would.
+  let micTimer;
+  function micNotice(ch, payload) {
+    if (micTimer && (ch === "notification:clear" || ch === "notification:show")) {
+      clearTimeout(micTimer);
+      micTimer = null;
+      daemon.send({ op: "micNotice", label: "" });
+    }
+    if (ch !== "notification:show" || payload?.type !== "MicSwitched" || !daemon?.alive) return false;
+    const label = payload.title?.vars?.micLabel?.trim();
+    daemon.send({ op: "micNotice", label: label || "Selected microphone" });
+    micTimer = setTimeout(() => {
+      micTimer = null;
+      daemon.send({ op: "micNotice", label: "" });
+      emitFrom(byRole.get("status"), "notification:clear", { type: payload.type, reason: "timeout" });
+    }, Number(payload.timeout) || 3000);
+    return true;
+  }
+
   function copyNotice(payload) {
     const recovery = nativeNotice(payload, electron.app.getLocale());
     if (recovery?.op !== "recover" || !daemon?.alive) return false;
@@ -1471,6 +1491,7 @@ function build(electron) {
 
       wc.send = (ch, ...args) => {
         try {
+          if (headless && role === "status" && micNotice(ch, args[0])) return;
           if (headless && !lazy.materialized) {
             if (lazy.route(ch, args)) return;
             if (lazy.queue.length < 500) lazy.queue.push([ch, args]);

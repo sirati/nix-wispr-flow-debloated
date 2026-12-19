@@ -60,6 +60,9 @@ pub enum Command {
     Indicator {
         state: String,
     },
+    MicNotice {
+        label: String,
+    },
     /// Show a simple notification (Wispr's "condensed" layout): title,
     /// button labels, timeout in milliseconds (0: none).
     Notify {

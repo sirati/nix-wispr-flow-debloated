@@ -9,7 +9,7 @@
 //! it with libdispatch, and a resting or hidden bar schedules nothing. Sizes
 //! are points, which are Wispr's CSS pixels.
 //!
-//! Everything here is safe Rust through objc2's generated AppKit bindings.
+//! Tracking area creation passes the view as its non-retained owner.
 //! The one class we define, `BarView`, overrides `mouseDown:`,
 //! `acceptsFirstMouse:` and `hitTest:` and declares `initWithFrame:`; those
 //! selector signatures (the `unsafe(...)` attributes) are checked against
@@ -25,8 +25,8 @@ use objc2::rc::{Allocated, Retained};
 use objc2::{define_class, extern_methods, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent, NSFont,
-    NSImage, NSImageView, NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSImage, NSImageView, NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString};
@@ -54,6 +54,16 @@ define_class!(
     struct BarView;
 
     impl BarView {
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            DispatchQueue::main().exec_async(|| with_bar(|bar| bar.refresh()));
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            DispatchQueue::main().exec_async(|| with_bar(|bar| bar.refresh()));
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let p = event.locationInWindow();
@@ -164,6 +174,21 @@ impl Bar {
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
         let view = BarView::init_with_frame(BarView::alloc(mtm), start);
+        // The view owns the tracking area and implements both selectors.
+        // InVisibleRect follows panel resizing without polling at rest.
+        #[allow(unsafe_code)]
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                start,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&tracking);
         view.setWantsLayer(true);
         let canvas = CALayer::new();
         canvas.setGeometryFlipped(true);
@@ -223,7 +248,7 @@ impl Bar {
     }
 
     fn refresh(&mut self) {
-        let pointer = if self.mode == Mode::Notice {
+        let pointer = if matches!(self.mode, Mode::Notice | Mode::Resting) {
             self.pointer()
         } else {
             None

@@ -872,6 +872,7 @@ fn serve(
                 None
             }
         });
+    let _ = pill_tx.send(PillCommand::LocalAvailable(asr.is_some()));
     let backend = cfg.backend.unwrap_or(if asr.is_some() {
         Backend::Local
     } else {
@@ -1223,6 +1224,9 @@ fn serve(
             Ok(Some(Command::Bar { visible })) => {
                 let _ = pill_tx.send(PillCommand::RestingBar(visible));
             }
+            Ok(Some(Command::MicNotice { label })) => {
+                let _ = pill_tx.send(PillCommand::MicNotice(label));
+            }
             Ok(Some(Command::Notify {
                 title,
                 actions,
@@ -1283,6 +1287,10 @@ fn serve(
             Ok(Some(Command::Hotkey(inputs))) => pending.extend(inputs),
             Ok(Some(Command::BarClick(action))) => {
                 pending.push_back(match (action.as_str(), cloud_capture.is_some()) {
+                    ("startLocal", false) if asr.is_some() => control::Input::Start {
+                        backend: Backend::Local,
+                        hands_free: true,
+                    },
                     ("start", false) => control::Input::Start {
                         backend: Backend::Wispr,
                         hands_free: true,

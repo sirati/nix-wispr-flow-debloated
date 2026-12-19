@@ -136,7 +136,9 @@ app.whenReady().then(async () => {
   let xdotool = null;
   try { xdotool = execSync("command -v xdotool").toString().trim(); } catch {}
   if (xdotool) {
-    execSync(`${xdotool} mousemove 640 786 click 1`); // the resting bar: 40x8 at 10 px above the bottom of the 1280x800 screen
+    execSync(`${xdotool} mousemove 640 786`);
+    await wait(350);
+    execSync(`${xdotool} mousemove 659 772 click 1`); // the resting bar: 40x8 at 10 px above the bottom of the 1280x800 screen
     await until("click", () => daemonEvents.some((event) => event.op === "cloudStart"), 3_000);
     check(daemonEvents.some((event) => event.op === "cloudStart"), "a resting-bar click starts its own retained cloud capture");
   } else {
@@ -157,6 +159,15 @@ app.whenReady().then(async () => {
   check(started?.transcriptionEntityUuid === "dict-1", "recordingStarted came back for the session");
   await until("chunks", () => chunks.length >= 10);
   check(renderers() === 0, "hands-free dictation draws in Rust, no status page");
+  let micClosed = false;
+  ipcMain.on("notification:clear", (_, payload) => {
+    if (payload.type === "MicSwitched" && payload.reason === "timeout") micClosed = true;
+  });
+  status.webContents.send("notification:show", {type:"MicSwitched", variant:"mini",
+    title:{key:"mic_switched_title",vars:{micLabel:"Studio Mic"}},timeout:350});
+  await wait(150);
+  check(renderers() === 0, "microphone notice keeps recording in Rust");
+  check(await until("mic notice cleared", () => micClosed, 1500), "mic notice expires without the status page");
   if (xdotool) {
     // The hands-free pill: 103x30 at the bottom centre; cancel is its left button.
     execSync(`${xdotool} mousemove 603 775 click 1`);

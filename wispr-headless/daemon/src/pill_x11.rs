@@ -228,7 +228,9 @@ impl Surface {
                 .background_pixel(0)
                 .border_pixel(0)
                 .colormap(colormap)
-                .event_mask(EventMask::BUTTON_PRESS),
+                .event_mask(
+                    EventMask::BUTTON_PRESS | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW,
+                ),
         )
         .map_err(|e| e.to_string())?;
         let gc = conn.generate_id().map_err(|e| e.to_string())?;
@@ -487,6 +489,7 @@ impl Surface {
 /// What the bar's loop waits for.
 enum Input {
     Command(PillCommand),
+    Pointer,
     /// A left click, in CSS pixels of the pill on screen.
     Click(f64, f64),
     Quit,
@@ -536,6 +539,11 @@ pub fn run(
         let area = shown_area.clone();
         std::thread::spawn(move || {
             while let Ok(event) = conn.wait_for_event() {
+                if matches!(event, XEvent::EnterNotify(_) | XEvent::LeaveNotify(_)) {
+                    if tx.send(Input::Pointer).is_err() {
+                        return;
+                    }
+                }
                 if let XEvent::ButtonPress(press) = event {
                     if press.detail != 1 {
                         continue;
@@ -569,10 +577,10 @@ pub fn run(
                 }
             }
             Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Input::Pointer) | Err(RecvTimeoutError::Timeout) => {}
         }
         let pointer = match (&surface, last) {
-            (Some(s), Some((Mode::Notice, area))) => s.pointer(area),
+            (Some(s), Some((Mode::Notice | Mode::Resting, area))) => s.pointer(area),
             _ => None,
         };
         let f = match surface.as_ref().and_then(|s| s.fonts.as_ref()) {
