@@ -36,4 +36,14 @@ export WISPR_HEADLESS_TEST_HOOKS=1
 export XDG_CACHE_HOME="$work/cache"
 export DICTATION_API_HOME="$work/broker"
 unset DISPLAY WAYLAND_DISPLAY
+if [[ -n "${WISPR_TEST_MAC_LOADER:-}" ]]; then
+    # Simulate the Nix volume appearing after Electron starts. Publish the
+    # profile only once the real loader has reached its first wait.
+    mv "$work/app/wispr-shim/index.js" "$work/shim.js"
+    sed -e "s#/nix/var/nix/profiles/mac-wispr-flow#$work/profile#" \
+        -e "s#await delay(250);#await delay(250); require('node:fs').mkdirSync('$work/profile/libexec', { recursive: true }); require('node:fs').copyFileSync('$work/shim.js', shim);#" \
+        "$WISPR_TEST_MAC_LOADER" > "$work/app/wispr-shim/index.mjs"
+    sed -i 's@index.js@index.mjs@' "$work/app/package.json"
+    sed -i '1i if (require("electron").app.isReady() || !globalThis.wisprShimLoader) throw Error("late shim installation");' "$work/app/main.js"
+fi
 xvfb-run -a --server-args="-screen 0 1280x800x24" electron "$work/app"

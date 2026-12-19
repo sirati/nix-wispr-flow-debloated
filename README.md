@@ -193,6 +193,11 @@ with a certificate that stays in the Mac's System keychain. Grant microphone
 and accessibility access once after switching from Wispr's own build; the
 certificate keeps them for later versions.
 
+At login, macOS can start Wispr before it unlocks the Nix Store. The app
+waits up to a minute for the shim to become available before loading Wispr.
+If the profile is still missing, Wispr opens with its own UI and shortcuts.
+Quit and reopen it once the volume is mounted to restore the Rust controls.
+
 The Mac build also has an optional Core ML path for Granite's audio encoder:
 
 ```nix

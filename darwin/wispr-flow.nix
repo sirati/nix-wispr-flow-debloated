@@ -249,23 +249,6 @@ let
     );
   };
 
-  profile = "/nix/var/nix/profiles/mac-wispr-flow";
-  loader = native.writeText "wispr-shim-loader.js" ''
-    // Loads the headless shim from the activated Nix profile
-    // (darwin/wispr-flow.nix), then Wispr's own entry. Without the profile,
-    // Wispr runs as usual.
-    "use strict";
-    const path = require("path");
-    globalThis.wisprShimLoader = true;
-    try {
-      require("${profile}/libexec/wispr-shim.js");
-    } catch (e) {
-      console.error("wispr-shim: not loaded:", e);
-    }
-    const root = path.join(__dirname, "..");
-    require(path.join(root, require(path.join(root, "package.json")).wisprOriginalMain));
-  '';
-
   app =
     native.runCommand "wispr-flow-macos-app-${version}"
       {
@@ -294,14 +277,14 @@ let
         # The shim itself lives in the activated profile, so changing it (or
         # wispr-headless) does not change this 600 MB store path.
         mkdir -p "$res/app/wispr-shim"
-        cp ${loader} "$res/app/wispr-shim/index.js"
+        cp ${./loader.mjs} "$res/app/wispr-shim/index.mjs"
         (cd "$res/wispr" && asar extract-file app.asar package.json && mv package.json ../app/package.json)
         node -e '
           const fs = require("fs"), f = process.argv[1];
           const p = JSON.parse(fs.readFileSync(f, "utf8"));
           if (p.wisprOriginalMain) throw new Error("package.json already shimmed");
           p.wisprOriginalMain = "../wispr/app.asar/" + p.main.replace(/^\.\//, "");
-          p.main = "wispr-shim/index.js";
+          p.main = "wispr-shim/index.mjs";
           fs.writeFileSync(f, JSON.stringify(p, null, 2) + "\n");
         ' "$res/app/package.json"
       '';

@@ -119,6 +119,7 @@ let
       "$executable" --include-ignored
     done
     node --test ${fixtures}/tests/helper-routing.cjs
+    export WISPR_TEST_MAC_LOADER=${../../darwin/loader.mjs}
     bash ${fixtures}/tests/electron/run.sh "$WISPR_HEADLESS_BIN"
   '';
 in
