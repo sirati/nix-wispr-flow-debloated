@@ -111,6 +111,8 @@ server dies. wispr-headless logs what it does, without what was said, to
 `$XDG_STATE_HOME/wispr-headless/log` on Linux (1 MB, then one older file).
 
 Hover over the resting bar for 200 ms to choose a hands-free recording.
+The strip expands over 210 ms with an OKLab gradient that fades to black.
+Moving away reverses the animation and closes the picker in up to 160 ms.
 The black bubble shows a white microphone for Wispr alone. With local
 recognition configured, click the green microphone on the left for local
 or the red one on the right for Wispr. Clicking before expansion starts

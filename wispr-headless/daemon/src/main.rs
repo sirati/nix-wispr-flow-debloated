@@ -22,6 +22,7 @@ mod log;
 #[cfg(target_os = "macos")]
 mod mic_mac;
 mod mics;
+mod oklab;
 #[cfg(target_os = "macos")]
 mod pill_mac;
 #[cfg(target_os = "linux")]

@@ -403,7 +403,8 @@ pub struct BarState {
     resting_bar: bool,
     local_available: bool,
     hover_since: Option<Instant>,
-    picker_width: Option<f64>,
+    picker_phase: f64,
+    picker_size: (f64, f64),
     mic_notice: String,
     enabled: bool,
     mic_active: bool,
@@ -435,7 +436,8 @@ impl Default for BarState {
             resting_bar: false,
             local_available: false,
             hover_since: None,
-            picker_width: None,
+            picker_phase: 0.,
+            picker_size: Mode::Resting.size(),
             mic_notice: String::new(),
             enabled: true,
             mic_active: false,
@@ -609,11 +611,11 @@ impl BarState {
             return None;
         }
         if self.shown == Mode::Resting {
-            let width = self.picker_width.unwrap_or(40.);
+            let width = self.picker_size.0;
             if x < 0. || x >= width {
                 return None;
             }
-            if self.picker_width.is_some() && self.local_available && x < width / 2. {
+            if self.picker_phase >= 0.4 && self.local_available && x < width / 2. {
                 return Some(BarEvent::Click("startLocal"));
             }
         }
@@ -646,45 +648,54 @@ impl BarState {
         }
         let t = now.duration_since(self.start).as_secs_f64();
         let mode = self.mode(now);
-        let hover = pointer.filter(|&(x, y)| {
+        let hovering = pointer.is_some_and(|(x, y)| {
             let (left, top) = self.main_origin;
-            let w = self.picker_width.unwrap_or(40.);
+            let (w, h) = self.picker_size;
             mode == Mode::Resting
                 && self.shown == Mode::Resting
-                && x >= left
-                && x < left + w
-                && y >= top
-                && y < top + if self.picker_width.is_some() { 36. } else { 8. }
+                && (left..left + w).contains(&x)
+                && (top..top + h).contains(&y)
         });
-        if hover.is_none() {
+        // Use the last drawn bounds for hit testing. Reverse along the same
+        // curve on re-entry without repeating the dwell or jumping to an end.
+        if mode != Mode::Resting {
+            self.picker_phase = 0.;
             self.hover_since = None;
-            self.picker_width = None;
-        } else if now.saturating_duration_since(*self.hover_since.get_or_insert(now))
-            >= Duration::from_millis(200)
-        {
-            self.picker_width = Some(if self.local_available { 80. } else { 48. });
+        } else if hovering {
+            let since = *self.hover_since.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(since);
+            let advance = if self.picker_phase > 0. {
+                dt
+            } else {
+                elapsed.saturating_sub(Duration::from_millis(200))
+            };
+            self.picker_phase = (self.picker_phase + advance.as_secs_f64() / 0.210).min(1.);
+        } else {
+            let leaving = self.hover_since.take().is_some();
+            if !leaving {
+                self.picker_phase = (self.picker_phase - dt.as_secs_f64() / 0.160).max(0.);
+            }
         }
         self.shown = mode;
         let mut shapes = Vec::new();
         let mut texts = Vec::new();
         let (size, animated) = match mode {
             Mode::Hidden => (mode.size(), false),
-            Mode::Resting if self.picker_width.is_some() => {
-                let w = self.picker_width.unwrap();
-                shapes.push(Shape::rect(0., 0., w, 36., 18., [0, 0, 0, 255]));
-                if self.local_available {
-                    shapes.push(Shape::rect(39.5, 9., 1., 18., 0.5, [60, 60, 62, 255]));
-                    microphone(21., 18., [74, 222, 128, 255], &mut shapes);
-                    microphone(59., 18., [255, 92, 92, 255], &mut shapes);
-                } else {
-                    microphone(24., 18., TEXT, &mut shapes);
-                }
-                ((w, 36.), false)
-            }
             Mode::Resting => {
-                let size = mode.size();
-                shapes.push(pill(size, self.fill(0x80), REST_OUTLINE, 1.0));
-                (size, hover.is_some())
+                self.picker_size = draw_picker(
+                    self.picker_phase,
+                    self.local_available,
+                    self.wispr_fill,
+                    &mut shapes,
+                );
+                (
+                    self.picker_size,
+                    if hovering {
+                        self.picker_phase < 1.
+                    } else {
+                        self.picker_phase > 0.
+                    },
+                )
             }
             Mode::Notice => match self.notice.as_mut() {
                 Some(n) => {
@@ -1185,6 +1196,85 @@ fn alert_icon(cx: f64, cy: f64, size: f64, fill: [u8; 4], shapes: &mut Vec<Shape
     ));
 }
 
+fn smoothstep(t: f64) -> f64 {
+    t * t * (3. - 2. * t)
+}
+
+fn draw_picker(phase: f64, local: bool, rest: [u8; 3], shapes: &mut Vec<Shape>) -> (f64, f64) {
+    use crate::oklab::Lab;
+    let p = smoothstep(phase);
+    let w = 40. + (if local { 40. } else { 8. }) * p;
+    let h = 8. + 28. * p;
+    let size = (w, h);
+    if phase == 0. {
+        shapes.push(pill(
+            size,
+            [rest[0], rest[1], rest[2], 128],
+            REST_OUTLINE,
+            1.,
+        ));
+        return size;
+    }
+    // A soft violet rim moves inward as the strip darkens. Both the
+    // temporal blend and the inset gradient interpolate in OKLab.
+    let black = Lab::from_rgb([0; 3]);
+    let base = Lab::from_rgb(rest).mix(black, p);
+    let glow = 4. * p * (1. - p);
+    let edge = base.mix(Lab::from_rgb(SPINNER), 0.72 * glow);
+    let alpha = (128. + 127. * p).round() as u8;
+    let mut body = Shape::rect(0., 0., w, h, h / 2., edge.rgba(alpha));
+    if p < 1. {
+        body.border = Some((
+            REST_OUTLINE.map(|v| (v as f64 * (1. - p)).round() as u8),
+            1. - p,
+        ));
+    }
+    shapes.push(body);
+    if p < 1. {
+        let steps = (h / 2. - 2.).floor() as usize;
+        for i in 1..=steps {
+            let inset = i as f64;
+            let color = edge.mix(base, smoothstep(inset / steps as f64));
+            shapes.push(Shape::rect(
+                inset,
+                inset,
+                w - 2. * inset,
+                h - 2. * inset,
+                h / 2. - inset,
+                color.rgba((255. * (p * 4.).min(1.)).round() as u8),
+            ));
+        }
+    }
+    let reveal = smoothstep(((phase - 0.25) / 0.75).clamp(0., 1.));
+    if reveal > 0. {
+        let first = shapes.len();
+        if local {
+            shapes.push(Shape::rect(
+                w / 2. - 0.5,
+                h / 2. - 9.,
+                1.,
+                18.,
+                0.5,
+                [60, 60, 62, 255],
+            ));
+            microphone(w / 2. - 19., h / 2., [74, 222, 128, 255], shapes);
+            microphone(w / 2. + 19., h / 2., [255, 92, 92, 255], shapes);
+        } else {
+            microphone(w / 2., h / 2., TEXT, shapes);
+        }
+        let scale = 0.4 + 0.6 * reveal;
+        for shape in &mut shapes[first..] {
+            shape.cx = w / 2. + (shape.cx - w / 2.) * scale;
+            shape.cy = h / 2. + (shape.cy - h / 2.) * scale;
+            shape.w *= scale;
+            shape.h *= scale;
+            shape.radius *= scale;
+            shape.fill[3] = (255. * reveal).round() as u8;
+        }
+    }
+    size
+}
+
 fn microphone(cx: f64, cy: f64, color: [u8; 4], shapes: &mut Vec<Shape>) {
     shapes.push(Shape::rect(cx - 3.5, cy - 10., 7., 12., 3.5, color));
     let mut previous = (cx - 7., cy - 3.);
@@ -1294,7 +1384,19 @@ mod tests {
             s.frame(at(200), &measure, None);
             s.frame(at(210), &measure, point);
             assert_eq!(s.frame(at(409), &measure, point).size, (40., 8.));
-            let frame = s.frame(at(410), &measure, point);
+            let strip = s.frame(at(410), &measure, point);
+            assert_eq!(strip.size, (40., 8.));
+            let mid = s.frame(at(515), &measure, point);
+            assert_eq!(mid.size, (if local { 60. } else { 44. }, 22.));
+            assert_ne!(mid.shapes[0].fill, mid.shapes[5].fill);
+            assert!(mid.animated);
+            s.frame(at(516), &measure, None);
+            let closing = s.frame(at(555), &measure, None);
+            assert!(closing.size.1 < mid.size.1 && closing.size.1 > 8.);
+            let reversed = s.frame(at(570), &measure, point);
+            assert!(reversed.size.1 > closing.size.1 && reversed.size.1 < 36.);
+            let frame = s.frame(at(800), &measure, point);
+            assert!(!frame.animated);
             assert_eq!(frame.size, (if local { 80. } else { 48. }, 36.));
             assert_eq!(frame.shapes[0].fill, [0, 0, 0, 255]);
             assert_eq!(
@@ -1304,7 +1406,10 @@ mod tests {
             if local {
                 assert_eq!(s.click(59., 18.), Some(BarEvent::Click("start")));
             }
-            assert_eq!(s.frame(at(430), &measure, None).size, (40., 8.));
+            assert_eq!(s.frame(at(5000), &measure, None).size, frame.size);
+            let closed = s.frame(at(5160), &measure, None);
+            assert_eq!(closed.size, (40., 8.));
+            assert!(!closed.animated);
         }
     }
 
@@ -1526,6 +1631,19 @@ mod tests {
         capture("single-mic");
         tx.send(PillCommand::LocalAvailable(true)).unwrap();
         capture("dual-mic");
+        // Capture the actual transition on a second hover.
+        let move_pointer = |x: &str| {
+            assert!(std::process::Command::new("xdotool")
+                .args(["mousemove", x, &(800 - 14 * scale).to_string()])
+                .status()
+                .unwrap()
+                .success());
+        };
+        move_pointer("300");
+        std::thread::sleep(Duration::from_millis(300));
+        move_pointer("640");
+        std::thread::sleep(Duration::from_millis(150));
+        capture("expanding-mic");
         tx.send(PillCommand::Popo).unwrap();
         tx.send(PillCommand::Mic(true)).unwrap();
         tx.send(PillCommand::Level(0.9)).unwrap();
