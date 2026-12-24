@@ -11,11 +11,13 @@ const vm = require("node:vm");
 const cache = fs.mkdtempSync(path.join(os.tmpdir(), "wispr-routing-"));
 process.on("exit", () => fs.rmSync(cache, { recursive: true, force: true }));
 const context = vm.createContext({ require, Buffer, setTimeout, clearTimeout, setImmediate,
-  process: { env: { XDG_CACHE_HOME: cache }, nextTick: process.nextTick, pid: process.pid } });
+  process: { env: { XDG_CACHE_HOME: cache }, nextTick: process.nextTick, pid: process.pid, platform: process.platform } });
 const source = fs.readFileSync(path.join(__dirname, "../shim.js"), "utf8");
 vm.runInContext(source.slice(0, source.indexOf("// Nothing here may stop Wispr")) + `
   globalThis.testing = { createCloudRetry, createPasteRouter, gateHelper, escapeHelper, unescapeHelper, patchWisprBundle, nativeNotice, pasteContext,
     setGate(gate) { pasteGate = gate; },
+    setPlatform(platform) { process.platform = platform; },
+    setWantAudioIntervals(want) { wantAudioIntervals = want; helperLink?.syncIntervals?.(); },
     helper() { return helperLink; },
     onHelperReady(callback) { onHelperReady = callback; },
     settleMs: HELPER_FIRST_MESSAGE_SETTLE_MS };
@@ -262,11 +264,12 @@ for (const bundle of (process.env.WISPR_TEST_BUNDLES ?? "").split(":").filter(Bo
       assert.equal(ended.length, expected, `status=${status}, text=${JSON.stringify(text)}, submit=${submit}`);
       if (expected) assert.equal(ended[0], "raw-empty-session");
     }
-    const empty = /(\w+)\|\|(\w+)\.status===(\w+)\.nf\.Empty\?\(globalThis\.wisprHeadlessEmpty\?\.\((\w+)\.ZZ\.uuid\),/.exec(patched);
+    const empty = /(\w+)\|\|(\w+)\.status===(\w+)\.nf\.Empty(?:\|\|(\w+))?\?\(globalThis\.wisprHeadlessEmpty\?\.\((\w+)\.ZZ\.uuid\),/.exec(patched);
     assert.ok(empty, "Wispr's actual no-output branch reports its UUID without a paste request");
     for (const [formatterEmpty, status, expected] of [[false, "empty", 1], [true, "formatted", 1], [false, "formatted", 0]]) {
       const ended = [];
-      const env = { [empty[1]]: formatterEmpty, [empty[2]]: { status }, [empty[3]]: { nf: { Empty: "empty" } }, [empty[4]]: { ZZ: { uuid: "empty-session" } }, wisprHeadlessEmpty: (uuid) => ended.push(uuid) };
+      const env = { [empty[1]]: formatterEmpty, [empty[2]]: { status }, [empty[3]]: { nf: { Empty: "empty" } }, [empty[5]]: { ZZ: { uuid: "empty-session" } }, wisprHeadlessEmpty: (uuid) => ended.push(uuid) };
+      if (empty[4]) env[empty[4]] = false;
       vm.runInNewContext(empty[0] + "true):false", env);
       assert.equal(ended.length, expected);
       if (expected) assert.equal(ended[0], "empty-session");
@@ -406,4 +409,63 @@ test("helper pastes preserve framing on fallback and emit acknowledged outcomes 
   testing.setGate(() => false);
   stdin.write(paste);
   assert.equal(writes[0], paste, "ordinary native pastes remain intact");
+});
+
+test("macOS helper idle monitors use a 30s mic-holder cadence and gate StartAllIntervals on mute/pause prefs", async () => {
+  const prevPlatform = context.process.platform;
+  testing.setPlatform("darwin");
+  testing.setWantAudioIntervals(null);
+  try {
+    const writes = [], responses = [];
+    const helper = new EventEmitter();
+    const fd = new EventEmitter();
+    const stdin = { write(chunk, done) { writes.push(JSON.parse(testing.unescapeHelper(String(chunk).slice(0, -1)))); done?.(); return true; } };
+    helper.stdin = stdin;
+    helper.stdio = [stdin, null, null, fd];
+    testing.gateHelper(helper);
+    const frame = (message) => testing.escapeHelper(JSON.stringify(message)) + "|";
+    fd.on("data", (chunk) => responses.push(JSON.parse(testing.unescapeHelper(String(chunk).slice(0, -1)))));
+
+    // Idle mic-holders monitor omits cadenceMs -> shim sets 30s; active meeting cadence (500ms) and disable pass unchanged.
+    stdin.write(frame({ HelperAPIRequest: { uuid: "m1", SetMicrophoneHoldersMonitor: { payload: { enabled: true } } } }));
+    stdin.write(frame({ HelperAPIRequest: { uuid: "m2", SetMicrophoneHoldersMonitor: { payload: { enabled: true, cadenceMs: 500 } } } }));
+    stdin.write(frame({ HelperAPIRequest: { uuid: "m3", SetMicrophoneHoldersMonitor: { payload: { enabled: false } } } }));
+    assert.equal(writes[0].HelperAPIRequest.SetMicrophoneHoldersMonitor.payload.cadenceMs, 30000);
+    assert.equal(writes[1].HelperAPIRequest.SetMicrophoneHoldersMonitor.payload.cadenceMs, 500);
+    assert.equal(writes[2].HelperAPIRequest.SetMicrophoneHoldersMonitor.payload.cadenceMs, undefined);
+
+    // StartAllIntervals is suppressed with a synthetic ACK when audio mute/pause is disabled.
+    writes.length = 0;
+    stdin.write(frame({ HelperAPIRequest: { uuid: "i1", StartAllIntervals: true } }));
+    await tick();
+    assert.equal(writes.length, 0, "StartAllIntervals stays suppressed until mute/pause is enabled");
+    assert.deepEqual(responses.at(-1), { HelperAPIResponse: { uuid: "i1", ACK: true } });
+
+    // Enabling mute/pause sends StartAllIntervals to the helper and hides its internal ACK from Wispr.
+    const responsesBefore = responses.length;
+    testing.setWantAudioIntervals(true);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].HelperAPIRequest.StartAllIntervals, true);
+    const startUuid = writes[0].HelperAPIRequest.uuid;
+    fd.emit("data", frame({ HelperAPIResponse: { uuid: startUuid, ACK: true } }));
+    assert.equal(responses.length, responsesBefore, "internal StartAllIntervals ACK does not leak to Wispr");
+
+    // Turning mute/pause off stops the helper intervals again.
+    testing.setWantAudioIntervals(false);
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].HelperAPIRequest.StopAllIntervals, true);
+    const stopUuid = writes[1].HelperAPIRequest.uuid;
+    fd.emit("data", frame({ HelperAPIResponse: { uuid: stopUuid, ACK: true } }));
+    assert.equal(responses.length, responsesBefore, "internal StopAllIntervals ACK does not leak to Wispr");
+
+    // StopAllIntervals while already stopped returns a synthetic ACK without writing to the helper.
+    stdin.write(frame({ HelperAPIRequest: { uuid: "i2", StopAllIntervals: true } }));
+    await tick();
+    assert.equal(writes.length, 2);
+    assert.deepEqual(responses.at(-1), { HelperAPIResponse: { uuid: "i2", ACK: true } });
+    helper.emit("exit");
+  } finally {
+    testing.setWantAudioIntervals(null);
+    testing.setPlatform(prevPlatform);
+  }
 });

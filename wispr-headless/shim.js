@@ -439,7 +439,7 @@ function patchWisprBundle(source) {
   });
   // Empty dictations bypass both paste paths. Observe Wispr's terminal
   // no-output branch itself, before its generic idle status loses the UUID.
-  const empty = /\w+\|\|\w+\.status===\w+\.nf\.Empty\?\(/g;
+  const empty = /\w+\|\|\w+\.status===\w+\.nf\.Empty(?:\|\|\w+)?\?\(/g;
   if ([...source.matchAll(empty)].length !== 1) throw new Error("unsupported Wispr empty result");
   source = source.replace(empty, (branch) => `${branch}globalThis.wisprHeadlessEmpty?.(${copyState}.ZZ.uuid),`);
   // A very quick release with zero audio returns before transcription and
@@ -491,8 +491,13 @@ let lastKeyAt = 0;
 let onKey = null; // (pressed: boolean, key: number) => void, set by build()
 let keyGate = null; // (pressed: boolean, key: number) => boolean, true: Wispr does not get it
 let pasteGate = null; // broker delivery for correlated Wispr transcripts
-let helperLink = null; // the running helper's { inject(key, pressed), ready }, see gateHelper
+let helperLink = null; // the running helper's { inject(key, pressed), syncIntervals(), ready }, see gateHelper
 let onHelperReady = null; // () => void, set by build(): the helper's link is ready
+// On macOS, Companion's StartAllIntervals polls CoreAudio every 2s for media
+// playback (only needed when mute/pause while dictating is enabled). Wait for
+// prefs before starting it.
+let wantAudioIntervals = null;
+const IDLE_MIC_HOLD_CADENCE_MS = 30_000;
 // Wispr reads the helper's pipe once it has spawned it and set up its
 // listeners; a key pressed before that would be lost. The link is ready
 // shortly after the helper's first message, or at the latest after this.
@@ -559,14 +564,40 @@ function gateHelper(child) {
   // Our events' uuids until Wispr acknowledges them (Wispr drops a message it
   // cannot read without an ACK, hence the bound).
   const ours = new Set();
+  // Requests we send directly to the helper (e.g. deferred StartAllIntervals)
+  // whose responses Wispr did not ask for.
+  const internalRequests = new Set();
   const pasteSessions = new Map();
   let injectedCount = 0;
   let suppressPasteKeys = false;
+  let intervalsRequested = false;
+  let intervalsRunning = false;
+  const gateCompanionIdle = process.platform === "darwin";
   const emitMessage = (message) => {
     const pasteId = message?.HelperAPIRequest?.PasteOutcome?.payload?.pasteId;
     const session = pasteSessions.get(pasteId);
     if (pasteId) pasteSessions.delete(pasteId);
     return pasteContext.run(session, () => realEmit.call(fd3, "data", Buffer.from(escapeHelper(JSON.stringify(message)) + "|", "utf8")));
+  };
+  const sendHelperControl = (action) => {
+    if (!stdin || !realWrite) return;
+    const uuid = `wispr-headless-ctrl-${process.pid}-${++injectedCount}`;
+    internalRequests.add(uuid);
+    if (internalRequests.size > 1000) internalRequests.delete(internalRequests.values().next().value);
+    try { realWrite.call(stdin, escapeHelper(JSON.stringify({ HelperAPIRequest: { uuid, [action]: true } })) + "|"); } catch {}
+  };
+  const syncIntervals = () => {
+    if (!gateCompanionIdle) return;
+    const want = wantAudioIntervals === true;
+    if (want && intervalsRequested && !intervalsRunning) {
+      intervalsRunning = true;
+      trace({ ev: "helper.intervals", action: "start" });
+      sendHelperControl("StartAllIntervals");
+    } else if (!want && intervalsRunning) {
+      intervalsRunning = false;
+      trace({ ev: "helper.intervals", action: "stop" });
+      sendHelperControl("StopAllIntervals");
+    }
   };
   const outcome = (request, payload, result) => {
     emitMessage({ HelperAPIResponse: { uuid: request.uuid, ACK: true } });
@@ -592,10 +623,13 @@ function gateHelper(child) {
       const text = typeof chunk === "string" ? chunk : Buffer.isBuffer(chunk) ? chunk.toString("utf8") : null;
       if (text?.endsWith("|")) {
         const messages = text.slice(0, -1).split("|");
-        const keep = messages.filter((raw) => {
-          if (ours.delete(ackOf(raw))) return false;
-          let request;
-          try { request = JSON.parse(unescapeHelper(raw))?.HelperAPIRequest; } catch { return true; }
+        let modified = false;
+        const keep = [];
+        for (const raw of messages) {
+          if (ours.delete(ackOf(raw))) { modified = true; continue; }
+          let parsed;
+          try { parsed = JSON.parse(unescapeHelper(raw)); } catch { keep.push(raw); continue; }
+          const request = parsed?.HelperAPIRequest;
           const payload = request?.PasteText?.payload;
           const session = payload?.transcriptEntityUUID ?? payload?.logAttributes?.transcriptEntityUuid;
           if (payload?.pasteId && typeof session === "string") {
@@ -605,19 +639,46 @@ function gateHelper(child) {
           if (payload && pasteGate?.(payload, (result) => {
             if (result.fallback) realWrite.call(stdin, raw + "|");
             else outcome(request, payload, result);
-          })) return false;
+          })) { modified = true; continue; }
           if (suppressPasteKeys && request?.SimulateKeyPress) {
             process.nextTick(() => emitMessage({ HelperAPIResponse: { uuid: request.uuid, ACK: true } }));
-            return false;
+            modified = true;
+            continue;
           }
-          return true;
-        });
+          if (gateCompanionIdle && request?.StartAllIntervals) {
+            intervalsRequested = true;
+            if (wantAudioIntervals !== true) {
+              trace({ ev: "helper.intervals", action: "suppressed" });
+              process.nextTick(() => emitMessage({ HelperAPIResponse: { uuid: request.uuid, ACK: true } }));
+              modified = true;
+              continue;
+            }
+            intervalsRunning = true;
+          }
+          if (gateCompanionIdle && request?.StopAllIntervals) {
+            intervalsRequested = false;
+            if (!intervalsRunning) {
+              process.nextTick(() => emitMessage({ HelperAPIResponse: { uuid: request.uuid, ACK: true } }));
+              modified = true;
+              continue;
+            }
+            intervalsRunning = false;
+          }
+          if (gateCompanionIdle && request?.SetMicrophoneHoldersMonitor?.payload?.enabled === true && request.SetMicrophoneHoldersMonitor.payload.cadenceMs == null) {
+            request.SetMicrophoneHoldersMonitor.payload.cadenceMs = IDLE_MIC_HOLD_CADENCE_MS;
+            trace({ ev: "helper.micMonitorCadence", cadenceMs: IDLE_MIC_HOLD_CADENCE_MS });
+            keep.push(escapeHelper(JSON.stringify(parsed)));
+            modified = true;
+            continue;
+          }
+          keep.push(raw);
+        }
         if (keep.length === 0) {
           const done = rest.find((a) => typeof a === "function");
           if (done) process.nextTick(done);
           return true;
         }
-        if (keep.length < messages.length) {
+        if (modified) {
           const out = keep.map((m) => m + "|").join("");
           chunk = typeof chunk === "string" ? out : Buffer.from(out, "utf8");
         }
@@ -628,6 +689,7 @@ function gateHelper(child) {
 
   const link = {
     ready: false,
+    syncIntervals,
     inject(key, pressed) {
       const uuid = `wispr-headless-${process.pid}-${++injectedCount}`;
       ours.add(uuid);
@@ -654,6 +716,12 @@ function gateHelper(child) {
   // The message to hand on (raw, still escaped), or null to keep it.
   const gate = (raw) => {
     const text = unescapeHelper(raw.toString("utf8"));
+    if (internalRequests.size > 0 && text.includes("HelperAPIResponse")) {
+      try {
+        const uuid = JSON.parse(text)?.HelperAPIResponse?.uuid;
+        if (internalRequests.delete(uuid)) return null;
+      } catch {}
+    }
     if (!text.includes("KeypressEvent")) return raw;
     let message;
     try { message = JSON.parse(text); } catch { return raw; }
@@ -765,16 +833,18 @@ function build(electron) {
     headless = false;
     trace({ ev: "fallback", why: "no daemon" });
   }
-  if (headless) {
+  // On Linux, helper processes (GPU, AudioService, VideoCaptureService) stay
+  // alive after the last renderer exits and hold compositor RAM; reaping them
+  // frees memory and Chromium restarts them on demand. On macOS, killing the
+  // GPU process causes Chromium to respawn it immediately and lock the browser
+  // and GPU into a 60 Hz CVDisplayLink/Viz spin (~3% CPU while idle).
+  const REAP_IDLE_HELPERS = process.platform !== "darwin";
+  if (headless && REAP_IDLE_HELPERS) {
     // Allow reaping the GPU process whenever no renderer is loaded without
     // hitting Chromium's crash limit or permanently disabling GPU acceleration.
     try { electron.app.commandLine.appendSwitch("disable-gpu-process-crash-limit"); } catch {}
   }
 
-  // Helper processes (GPU, AudioService, VideoCaptureService) stay alive after
-  // the last renderer exits and hold Metal/compositor RAM and VRAM. Reap them
-  // once no renderer is loaded and hide the resulting child-process-gone from
-  // Wispr's GPU crash guard and Sentry; Chromium restarts them on demand.
   const HELPER_REAP_MS = 500;
   const killingHelpers = new Map(); // tag -> expiry timestamp
   let helperReapTimer = null;
@@ -796,7 +866,7 @@ function build(electron) {
   };
   const reapIdleHelpers = () => {
     helperReapTimer = null;
-    if (!headless || anyWindowLoaded()) return;
+    if (!REAP_IDLE_HELPERS || !headless || anyWindowLoaded()) return;
     let metrics;
     try { metrics = electron.app.getAppMetrics(); } catch { return; }
     const now = Date.now();
@@ -812,7 +882,7 @@ function build(electron) {
   };
   const scheduleHelperReap = () => {
     cancelHelperReap();
-    if (!headless || anyWindowLoaded()) return;
+    if (!REAP_IDLE_HELPERS || !headless || anyWindowLoaded()) return;
     helperReapTimer = setTimeout(reapIdleHelpers, HELPER_REAP_MS);
     helperReapTimer.unref?.();
   };
@@ -1094,6 +1164,15 @@ function build(electron) {
     daemon?.send({ op: "mics", ranked });
   }
 
+  function updateAudioIntervals(state) {
+    const user = state?.prefs?.user;
+    if (!user || (user.shouldMuteAudio === undefined && user.shouldPauseAudio === undefined)) return;
+    const want = Boolean(user.shouldMuteAudio || user.shouldPauseAudio);
+    if (want === wantAudioIntervals) return;
+    wantAudioIntervals = want;
+    helperLink?.syncIntervals?.();
+  }
+
   function updateBar(state) {
     const user = state?.prefs?.user;
     if (!user) return;
@@ -1227,6 +1306,7 @@ function build(electron) {
       this.notificationActive = false;
       this.remindersActive = false;
       this.barHidden = true;
+      this.mousePollSuspended = false;
       this.drawsMoreThanBar = false;
       this.meeting = false;
     }
@@ -1245,7 +1325,13 @@ function build(electron) {
       this.loading = new Promise((resolve) => {
         this.wc.once("did-finish-load", () => {
           this.loading = null;
-          if (this.role === "status") setTimeout(() => { if (this.materialized) daemon?.send({ op: "pill", enabled: false }); }, HANDOVER_MS);
+          if (this.role === "status") {
+            setTimeout(() => { if (this.materialized) daemon?.send({ op: "pill", enabled: false }); }, HANDOVER_MS);
+            if (this.mousePollSuspended) {
+              this.mousePollSuspended = false;
+              emitFrom(this, "status:barVisible", undefined);
+            }
+          }
           const queued = this.queue.splice(0);
           for (const [ch, a] of queued) this.realSend(ch, ...a);
           if (this.wantVisible && !this.win.isDestroyed()) this.realWin[this.showMethod].call(this.win);
@@ -1284,7 +1370,11 @@ function build(electron) {
         setTimeout(() => { this.killing = false; }, 5_000);
         try { process.kill(pid, "SIGKILL"); } catch {}
       }
-      if (this.role === "status") daemon?.send({ op: "pill", enabled: true });
+      if (this.role === "status") {
+        daemon?.send({ op: "pill", enabled: true });
+        this.mousePollSuspended = true;
+        emitFrom(this, "status:barHidden", undefined);
+      }
       scheduleHelperReap();
     }
 
@@ -1319,6 +1409,7 @@ function build(electron) {
         this.ack(a);
         updateMics(a?.state);
         updateShortcuts(a?.state);
+        updateAudioIntervals(a?.state);
         if (this.role === "status" && a?.state) {
           const changed = this.lastState ? changedPaths(this.lastState, a.state) : [];
           this.prevState = this.lastState;
@@ -1411,6 +1502,7 @@ function build(electron) {
     if (ch === "zubridge:state-update") {
       updateMics(args[0]?.state);
       updateShortcuts(args[0]?.state);
+      updateAudioIntervals(args[0]?.state);
     }
     if (lazy.role === "status" && ch === "zubridge:state-update" && args[0]?.state) {
       lazy.prevState = lazy.lastState;
@@ -1473,9 +1565,33 @@ function build(electron) {
           if (method !== "focus") lazy.showMethod = method;
           lazy.cancelIdle();
           if (!headless || lazy.materialized) return lazy.loading ? undefined : BrowserWindow.prototype[method].apply(self, args);
-          if (role === "status") return undefined; // the Rust indicator stands in
+          if (role === "status") {
+            // Wispr starts its 400 ms alpha hit-test poll right after
+            // showInactive(); stop it while the status page stays unloaded.
+            setImmediate(() => {
+              if (headless && !lazy.materialized && !lazy.win.isDestroyed()) {
+                lazy.mousePollSuspended = true;
+                emitFrom(lazy, "status:barHidden", undefined);
+              }
+            });
+            return undefined; // the Rust indicator stands in
+          }
           lazy.materialize(method);
           return undefined;
+        };
+      }
+      const realCapturePage = wc.capturePage?.bind(wc);
+      if (realCapturePage) {
+        wc.capturePage = (...args) => {
+          if (headless && !lazy.materialized) return Promise.resolve(electron.nativeImage.createEmpty());
+          return realCapturePage(...args);
+        };
+      }
+      const realInvalidate = wc.invalidate?.bind(wc);
+      if (realInvalidate) {
+        wc.invalidate = (...args) => {
+          if (headless && !lazy.materialized) return;
+          return realInvalidate(...args);
         };
       }
       this.hide = function (...args) {

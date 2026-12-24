@@ -77,6 +77,8 @@ app.whenReady().then(async () => {
   await wait(2_000);
   check(renderers() === 0, `no renderers at startup (have ${renderers()})`);
   check(status.isVisible(), "status window counts as shown");
+  const unmaterializedCapture = await status.webContents.capturePage({ x: 0, y: 0, width: 1, height: 1 });
+  check(unmaterializedCapture.isEmpty() && renderers() === 0, "capturePage on an unmaterialized status window returns empty without loading a renderer");
 
   // Store sync: virtual windows acknowledge.
   for (let i = 0; i < 3; i++) for (const w of [status, hub, menu]) w.webContents.send("zubridge:state-update", { updateId: `u${i}-${w.id}`, state: { prefs: { n: i } } });
