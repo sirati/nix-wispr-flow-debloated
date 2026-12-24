@@ -200,8 +200,39 @@ let
   # From the binary cache; the build machine only downloads it.
   ffmpeg = darwin.ffmpeg-headless.bin;
 
+  # Event-driven timer interposer for macOS Wispr Flow Companion; eliminates
+  # its 200 Hz idle polling when stdenv and sdk are provided.
+  companionIdleDylib =
+    if stdenv == null || sdk == null then
+      null
+    else
+      stdenv.mkDerivation {
+        pname = "wispr-companion-idle";
+        version = "0.1.0";
+        dontUnpack = true;
+        dontStrip = true;
+        dontPatchShebangs = true;
+        buildPhase = ''
+          cc="${stdenv.cc}/bin/${stdenv.cc.targetPrefix}cc"
+          "$cc" -O2 -Wall -Wextra -fno-objc-arc -dynamiclib \
+            -install_name "$out/lib/libwispr-companion-idle.dylib" \
+            -L"${sdk}/usr/lib/swift" \
+            -framework Foundation -framework CoreGraphics -framework IOKit \
+            -lswiftDispatch \
+            ${./companion-idle.m} ${./companion-idle-trampoline.S} \
+            -o libwispr-companion-idle.dylib
+          ${native.rcodesign}/bin/rcodesign sign libwispr-companion-idle.dylib
+        '';
+        installPhase = ''
+          install -Dm755 libwispr-companion-idle.dylib "$out/lib/libwispr-companion-idle.dylib"
+        '';
+      };
+
   shim = native.replaceVars ../wispr-headless/shim.js {
     daemon = "${daemon}/bin/wispr-headless";
+    companionIdleDylib = native.lib.optionalString (
+      companionIdleDylib != null
+    ) "${companionIdleDylib}/lib/libwispr-companion-idle.dylib";
     pwcat = "";
     micTarget = "";
     # The default input, 16 kHz mono s16 on stdout, flushed per packet.
@@ -293,7 +324,7 @@ builders.runCommand "mac-wispr-flow"
   {
     dontPatchShebangs = true;
     meta.platforms = [ "aarch64-darwin" ];
-    passthru = { inherit app daemon shim; };
+    passthru = { inherit app daemon shim companionIdleDylib; };
   }
   ''
     mkdir -p "$out/bin" "$out/libexec"
@@ -304,6 +335,7 @@ builders.runCommand "mac-wispr-flow"
       --replace-fail '@bundle@' "$out" \
       --replace-fail '@version@' '${version}' \
       --replace-fail '@user@' ${native.lib.escapeShellArg user} \
-      --replace-fail '@identity@' ${native.lib.escapeShellArg signingIdentity}
+      --replace-fail '@identity@' ${native.lib.escapeShellArg signingIdentity} \
+      --replace-fail '@resignCompanion@' '${if companionIdleDylib != null then "1" else "0"}'
     chmod 755 "$out/bin/activate"
   ''

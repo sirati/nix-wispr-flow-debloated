@@ -12,6 +12,8 @@ target='/Applications/Wispr Flow.app'
 source_app="$bundle/Applications/Wispr Flow.app"
 keychain=/Library/Keychains/System.keychain
 identity='@identity@'
+resign_companion='@resignCompanion@'
+companion_rel='Contents/Resources/swift-helper-app-dist/Wispr Flow Companion.app'
 state_dir='/Library/Application Support/nix-wispr-flow'
 backups="$user_home/.local/setup/app-backups"
 
@@ -68,6 +70,14 @@ installed=$(cat "$state_dir/installed" 2>/dev/null || true)
 same_app=0
 if [[ "$installed" == "$app_store" && -d "$target" ]] && codesign --verify "$target" 2>/dev/null; then
     same_app=1
+    if [[ "$resign_companion" == 1 && -d "$target/$companion_rel" ]]; then
+        companion_sig=$( { codesign -dv "$target/$companion_rel" 2>&1 || true; } )
+        if ! codesign --verify "$target/$companion_rel" 2>/dev/null \
+            || [[ "$companion_sig" != *"Authority=$identity"* ]] \
+            || [[ "$companion_sig" == *"(runtime)"* ]]; then
+            same_app=0
+        fi
+    fi
 fi
 
 user_run() { launchctl asuser "$uid" sudo -u "$user" "$@"; }
@@ -108,8 +118,13 @@ if [[ "$same_app" == 0 ]]; then
     ditto "$source_app" "$new"
     chmod -R u+w "$new"
     chown -R "$user":admin "$new"
-    # Only the outer bundle: Electron's and Wispr's nested code keep Wispr's
-    # signatures, which still match.
+    if [[ "$resign_companion" == 1 && -d "$new/$companion_rel" ]]; then
+        # Re-sign the nested Swift helper without Hardened Runtime so
+        # DYLD_INSERT_LIBRARIES can load the idle timer interposer dylib.
+        codesign --force --sign "$identity" --keychain "$keychain" "$new/$companion_rel"
+        codesign --verify "$new/$companion_rel"
+    fi
+    # Sign the outer bundle with the local certificate so macOS preserves permissions.
     codesign --force --sign "$identity" --keychain "$keychain" "$new"
     codesign --verify "$new"
     rm -rf "$target"

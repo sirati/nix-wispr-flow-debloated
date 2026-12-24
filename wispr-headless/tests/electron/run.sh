@@ -19,7 +19,7 @@ printf '{"server":"/nonexistent-wispr-test-model"}\n' > "$work/asr.json"
 sed -e "s#@daemon@#$daemon#" -e "s#@pwcat@#/bin/true#" -e "s#@micTarget@##" \
 	-e "s#@captureCmd@##" -e "s#@deviceName@##" -e "s#@playerCmd@##" -e "s#@fontDir@#${WISPR_TEST_FONT_DIR:-}#" \
 	-e "s#@backend@#wispr#" -e "s#@asrConfig@#$work/asr.json#" -e "s#@barColor@##" -e "s#@localBarColor@##" -e "s#@daemonArgs@##" -e "s#@suppressWisprShortcut@#1#" \
-	-e "s#@wisprPushToTalkCode@#131#" -e "s#@wisprHandsFreeCode@#130#" -e "s#@rebindWisprShortcuts@#1#" \
+	-e "s#@wisprPushToTalkCode@#131#" -e "s#@wisprHandsFreeCode@#130#" -e "s#@rebindWisprShortcuts@#1#" -e "s#@companionIdleDylib@##" \
 	"$here/../../shim.js" > "$work/app/wispr-shim/index.js"
 printf '{"name":"wispr-like","main":"wispr-shim/index.js","wisprOriginalMain":"main.js"}\n' > "$work/app/package.json"
 

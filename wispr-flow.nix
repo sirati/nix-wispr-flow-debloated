@@ -190,6 +190,7 @@ let
     captureCmd = "";
     deviceName = "";
     playerCmd = "";
+    companionIdleDylib = "";
   };
 
   # With wispr-ime, the helper's PasteText commits text through the input

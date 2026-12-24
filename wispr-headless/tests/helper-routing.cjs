@@ -14,7 +14,7 @@ const context = vm.createContext({ require, Buffer, setTimeout, clearTimeout, se
   process: { env: { XDG_CACHE_HOME: cache }, nextTick: process.nextTick, pid: process.pid, platform: process.platform } });
 const source = fs.readFileSync(path.join(__dirname, "../shim.js"), "utf8");
 vm.runInContext(source.slice(0, source.indexOf("// Nothing here may stop Wispr")) + `
-  globalThis.testing = { createCloudRetry, createPasteRouter, gateHelper, escapeHelper, unescapeHelper, patchWisprBundle, nativeNotice, pasteContext,
+  globalThis.testing = { createCloudRetry, createPasteRouter, gateHelper, escapeHelper, unescapeHelper, patchWisprBundle, nativeNotice, pasteContext, withCompanionIdleEnv,
     setGate(gate) { pasteGate = gate; },
     setPlatform(platform) { process.platform = platform; },
     setWantAudioIntervals(want) { wantAudioIntervals = want; helperLink?.syncIntervals?.(); },
@@ -434,38 +434,72 @@ test("macOS helper idle monitors use a 30s mic-holder cadence and gate StartAllI
     assert.equal(writes[1].HelperAPIRequest.SetMicrophoneHoldersMonitor.payload.cadenceMs, 500);
     assert.equal(writes[2].HelperAPIRequest.SetMicrophoneHoldersMonitor.payload.cadenceMs, undefined);
 
-    // StartAllIntervals is suppressed with a synthetic ACK when audio mute/pause is disabled.
+    // Companion launches with its audio/parent intervals already active, so
+    // suppressing startup StartAllIntervals sends StopAllIntervals to cancel
+    // them and replies to Wispr with a synthetic ACK.
     writes.length = 0;
     stdin.write(frame({ HelperAPIRequest: { uuid: "i1", StartAllIntervals: true } }));
     await tick();
-    assert.equal(writes.length, 0, "StartAllIntervals stays suppressed until mute/pause is enabled");
+    assert.equal(writes.length, 1, "suppressing startup StartAllIntervals sends StopAllIntervals");
+    assert.equal(writes[0].HelperAPIRequest.StopAllIntervals, true);
+    const initialStopUuid = writes[0].HelperAPIRequest.uuid;
+    const responsesAfterInit = responses.length;
+    fd.emit("data", frame({ HelperAPIResponse: { uuid: initialStopUuid, ACK: true } }));
+    assert.equal(responses.length, responsesAfterInit, "internal startup StopAllIntervals ACK does not leak to Wispr");
     assert.deepEqual(responses.at(-1), { HelperAPIResponse: { uuid: "i1", ACK: true } });
 
     // Enabling mute/pause sends StartAllIntervals to the helper and hides its internal ACK from Wispr.
     const responsesBefore = responses.length;
     testing.setWantAudioIntervals(true);
-    assert.equal(writes.length, 1);
-    assert.equal(writes[0].HelperAPIRequest.StartAllIntervals, true);
-    const startUuid = writes[0].HelperAPIRequest.uuid;
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].HelperAPIRequest.StartAllIntervals, true);
+    const startUuid = writes[1].HelperAPIRequest.uuid;
     fd.emit("data", frame({ HelperAPIResponse: { uuid: startUuid, ACK: true } }));
     assert.equal(responses.length, responsesBefore, "internal StartAllIntervals ACK does not leak to Wispr");
 
     // Turning mute/pause off stops the helper intervals again.
     testing.setWantAudioIntervals(false);
-    assert.equal(writes.length, 2);
-    assert.equal(writes[1].HelperAPIRequest.StopAllIntervals, true);
-    const stopUuid = writes[1].HelperAPIRequest.uuid;
+    assert.equal(writes.length, 3);
+    assert.equal(writes[2].HelperAPIRequest.StopAllIntervals, true);
+    const stopUuid = writes[2].HelperAPIRequest.uuid;
     fd.emit("data", frame({ HelperAPIResponse: { uuid: stopUuid, ACK: true } }));
     assert.equal(responses.length, responsesBefore, "internal StopAllIntervals ACK does not leak to Wispr");
 
     // StopAllIntervals while already stopped returns a synthetic ACK without writing to the helper.
     stdin.write(frame({ HelperAPIRequest: { uuid: "i2", StopAllIntervals: true } }));
     await tick();
-    assert.equal(writes.length, 2);
+    assert.equal(writes.length, 3);
     assert.deepEqual(responses.at(-1), { HelperAPIResponse: { uuid: "i2", ACK: true } });
     helper.emit("exit");
   } finally {
     testing.setWantAudioIntervals(null);
     testing.setPlatform(prevPlatform);
   }
+});
+
+test("withCompanionIdleEnv injects DYLD_INSERT_LIBRARIES on macOS without clobbering existing entries", () => {
+  const dummyDylib = path.join(cache, "libwispr-companion-idle.dylib");
+  fs.writeFileSync(dummyDylib, "");
+  const macCtx = vm.createContext({ require, Buffer, setTimeout, clearTimeout, setImmediate,
+    process: { env: { XDG_CACHE_HOME: cache, KEEP_VAR: "1" }, nextTick: process.nextTick, pid: process.pid, platform: "darwin" } });
+  const patchedSource = source.slice(0, source.indexOf("// Nothing here may stop Wispr"))
+    .replace("@companionIdleDylib@", dummyDylib);
+  vm.runInContext(patchedSource + "\nglobalThis.withCompanionIdleEnv = withCompanionIdleEnv;\n", macCtx);
+
+  const [args1, opts1] = macCtx.withCompanionIdleEnv([["--flag"], { env: { FOO: "bar" } }]);
+  assert.deepEqual([...args1], ["--flag"]);
+  assert.equal(opts1.env.FOO, "bar");
+  assert.equal(opts1.env.DYLD_INSERT_LIBRARIES, dummyDylib);
+
+  const [args2, opts2] = macCtx.withCompanionIdleEnv([{ env: { DYLD_INSERT_LIBRARIES: "/other.dylib" } }]);
+  assert.deepEqual([...args2], []);
+  assert.equal(opts2.env.DYLD_INSERT_LIBRARIES, `${dummyDylib}:/other.dylib`);
+
+  const [, opts3] = macCtx.withCompanionIdleEnv([["--arg"]]);
+  assert.equal(opts3.env.KEEP_VAR, "1");
+  assert.equal(opts3.env.DYLD_INSERT_LIBRARIES, dummyDylib);
+
+  macCtx.process.platform = "linux";
+  const linuxRest = [["--flag"], { env: { FOO: "bar" } }];
+  assert.equal(macCtx.withCompanionIdleEnv(linuxRest), linuxRest);
 });

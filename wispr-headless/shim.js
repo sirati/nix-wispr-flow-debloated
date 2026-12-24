@@ -68,6 +68,8 @@ const SUPPRESS_WISPR_SHORTCUT = "@suppressWisprShortcut@";
 const WISPR_PTT_CODE = "@wisprPushToTalkCode@";
 const WISPR_HANDS_FREE_CODE = "@wisprHandsFreeCode@";
 const REBIND_WISPR_SHORTCUTS = "@rebindWisprShortcuts@";
+// macOS only: interposer dylib for Wispr Flow Companion's idle polling timers.
+const COMPANION_IDLE_DYLIB = "@companionIdleDylib@";
 const given = (v) => Boolean(v) && !v.startsWith("@");
 
 const TRACE_MAX = 20 * 1024 * 1024;
@@ -525,9 +527,32 @@ function sawKey(p) {
   return { key, pressed };
 }
 
+function withCompanionIdleEnv(rest) {
+  if (process.platform !== "darwin" || !given(COMPANION_IDLE_DYLIB)) return rest;
+  if (!fs.existsSync(COMPANION_IDLE_DYLIB)) return rest;
+  const args = Array.isArray(rest[0]) ? rest[0] : [];
+  const opts = Array.isArray(rest[0]) ? (rest[1] || {}) : (rest[0] || {});
+  const baseEnv = opts.env ? { ...opts.env } : { ...process.env };
+  const existing = baseEnv.DYLD_INSERT_LIBRARIES;
+  baseEnv.DYLD_INSERT_LIBRARIES = existing ? `${COMPANION_IDLE_DYLIB}:${existing}` : COMPANION_IDLE_DYLIB;
+  return [args, { ...opts, env: baseEnv }];
+}
+
 function watchHelper() {
   const realSpawn = childProcess.spawn;
   childProcess.spawn = function (command, ...rest) {
+    const isMacCompanion = process.platform === "darwin" && /swift-helper-app-dist/.test(String(command));
+    if (given(DAEMON) && isMacCompanion) {
+      try {
+        const updated = withCompanionIdleEnv(rest);
+        if (updated !== rest) {
+          rest = updated;
+          trace({ ev: "helper.idleInterposer" });
+        }
+      } catch (e) {
+        trace({ ev: "helper.idleInterposerFailed", error: String(e).slice(0, 200) });
+      }
+    }
     const child = realSpawn.call(this, command, ...rest);
     try {
       // Its messages come on an extra pipe (fd 3); stdout only carries logs.
@@ -570,9 +595,11 @@ function gateHelper(child) {
   const pasteSessions = new Map();
   let injectedCount = 0;
   let suppressPasteKeys = false;
-  let intervalsRequested = false;
-  let intervalsRunning = false;
   const gateCompanionIdle = process.platform === "darwin";
+  let intervalsRequested = false;
+  // Companion starts isAudioPlayingTimer and checkParentTimer at launch before
+  // Wispr ever sends StartAllIntervals, so treat them as running initially.
+  let intervalsRunning = gateCompanionIdle;
   const emitMessage = (message) => {
     const pasteId = message?.HelperAPIRequest?.PasteOutcome?.payload?.pasteId;
     const session = pasteSessions.get(pasteId);
@@ -648,7 +675,13 @@ function gateHelper(child) {
           if (gateCompanionIdle && request?.StartAllIntervals) {
             intervalsRequested = true;
             if (wantAudioIntervals !== true) {
-              trace({ ev: "helper.intervals", action: "suppressed" });
+              if (intervalsRunning) {
+                intervalsRunning = false;
+                trace({ ev: "helper.intervals", action: "stop" });
+                sendHelperControl("StopAllIntervals");
+              } else {
+                trace({ ev: "helper.intervals", action: "suppressed" });
+              }
               process.nextTick(() => emitMessage({ HelperAPIResponse: { uuid: request.uuid, ACK: true } }));
               modified = true;
               continue;
@@ -704,6 +737,7 @@ function gateHelper(child) {
     if (link.ready || helperLink !== link) return;
     link.ready = true;
     trace({ ev: "helper.ready" });
+    if (gateCompanionIdle && wantAudioIntervals === false) syncIntervals();
     onHelperReady?.();
   };
   let heard = false;
