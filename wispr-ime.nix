@@ -13,6 +13,7 @@
 # Apps must talk to GNOME through its own text channel for any of this to
 # reach them, so GTK_IM_MODULE/QT_IM_MODULE are not set while this is on;
 # XMODIFIERS stays for XWayland programs, which keep talking to fcitx5 directly.
+{ unit2nix ? null }:
 {
   config,
   lib,
@@ -35,7 +36,7 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.callPackage ./wispr-ime { };
+      default = pkgs.callPackage ./wispr-ime { inherit unit2nix; };
       defaultText = lib.literalMD "the crate in `./wispr-ime`";
       description = "The wispr-ime package.";
     };

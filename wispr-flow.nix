@@ -22,7 +22,7 @@
 #
 # flake.nix applies this to the pinned wispr-flow-linux source; the result is
 # the NixOS module.
-{ wispr-flow-linux }:
+{ wispr-flow-linux, unit2nix ? null }:
 {
   config,
   lib,
@@ -92,7 +92,7 @@ let
 
   patchDir = "${wispr-flow-linux}/scripts/patches";
 
-  headlessDaemon = pkgs.callPackage ./wispr-headless/daemon { };
+  headlessDaemon = pkgs.callPackage ./wispr-headless/daemon { inherit unit2nix; };
   local = cfg.headless.localAsr;
   # The flow bar's fills (--bar-color).
   colour = lib.types.strMatching "#[0-9a-fA-F]{6}";
