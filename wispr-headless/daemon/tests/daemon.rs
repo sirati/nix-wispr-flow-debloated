@@ -630,8 +630,8 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
     use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
     use dictation_api::{
         ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest,
-        SessionPhase, Transport, FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_LIVE_TRANSCRIPT,
-        FEATURE_VISUALIZATION, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+        ProviderRole, SessionPhase, Transport, FEATURE_CONTEXT, FEATURE_END_INTENT,
+        FEATURE_LIVE_TRANSCRIPT, FEATURE_VISUALIZATION, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     };
     use std::os::unix::net::UnixListener;
 
@@ -672,9 +672,11 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                 major: PROTOCOL_MAJOR,
                 minor: PROTOCOL_MINOR,
                 name,
+                role,
                 features,
             } => {
                 assert_eq!(name, "Wispr Flow");
+                assert!(matches!(role, None | Some(ProviderRole::Capture)));
                 assert!(features.iter().any(|f| f == FEATURE_VISUALIZATION));
                 assert!(features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT));
                 assert!(features.iter().any(|f| f == FEATURE_END_INTENT));
@@ -796,10 +798,12 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                 ProviderRequest::Complete {
                     session,
                     transcript,
+                    post_process,
                 } if session == "s-consumer-start" => {
                     assert!(resolved_end, "resolve_end must precede complete");
                     assert!(saw_processing_status, "processing status expected");
                     assert!(saw_live_transcript, "live_transcript expected before complete");
+                    assert_eq!(post_process, Some(true), "local ASR must request post_process");
                     assert_eq!(transcript.text, "local words");
                     assert!(!transcript.submit);
                     send(
@@ -807,6 +811,7 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                         &encode_event(&ProviderEvent::Finished {
                             session,
                             applied: true,
+                            transcript: None,
                             message: None,
                         })
                         .unwrap(),
@@ -900,8 +905,10 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                 ProviderRequest::Complete {
                     session,
                     transcript,
+                    post_process,
                 } if session == sid => {
                     assert!(saw_offline_retry, "expected offline retrying status before complete");
+                    assert_eq!(post_process, Some(false), "Wispr cloud must skip post_process");
                     assert_eq!(transcript.text, "");
                     assert!(transcript.submit, "empty transcript with submit=true is valid");
                     send(
@@ -909,6 +916,7 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                         &encode_event(&ProviderEvent::Finished {
                             session,
                             applied: true,
+                            transcript: None,
                             message: None,
                         })
                         .unwrap(),
@@ -954,12 +962,13 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
             let cmd = parse_raw_command(&frame).unwrap();
             let req = cmd.parse_provider_request().unwrap();
             send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
-            if matches!(req, ProviderRequest::Complete { ref session, .. } if session == &fail_sid) {
+            if matches!(req, ProviderRequest::Complete { ref session, post_process: Some(false), .. } if session == &fail_sid) {
                 send(
                     &mut stream,
                     &encode_event(&ProviderEvent::Finished {
                         session: fail_sid,
                         applied: false,
+                        transcript: None,
                         message: Some("field destroyed".into()),
                     })
                     .unwrap(),
@@ -1165,14 +1174,17 @@ fn ddp01_local_dictation_streams_live_transcripts_while_capturing() {
                 ProviderRequest::Complete {
                     session,
                     transcript,
+                    post_process,
                 } if session == "s-live" => {
                     assert!(saw_stable, "expected stable live_transcript before complete");
+                    assert_eq!(post_process, Some(true));
                     assert_eq!(transcript.text, "local words");
                     send(
                         &mut stream,
                         &encode_event(&ProviderEvent::Finished {
                             session,
                             applied: true,
+                            transcript: None,
                             message: None,
                         })
                         .unwrap(),
@@ -1203,6 +1215,318 @@ fn ddp01_local_dictation_streams_live_transcripts_while_capturing() {
         .expect("tentative live_transcript while capturing");
     daemon.send(r#"{"op":"dictateEnd"}"#);
     assert_eq!(daemon.next_op("transcript")["text"], "local words");
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ddp01_uncaptured_local_uses_processor_refined_transcript_and_submit() {
+    use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
+    use dictation_api::{
+        BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest, SessionPhase,
+        Transcript, Transport, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::tempdir().unwrap();
+    let sock = home.path().join("provider.sock");
+    let endpoint = home.path().join("endpoint.json");
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::fs::write(
+        &endpoint,
+        serde_json::to_vec(&Endpoint {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+            transport: Transport::Unix,
+            consumer: None,
+            provider: Some(sock.to_string_lossy().into_owned()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
+            s.write_all(bytes).unwrap();
+            s.flush().unwrap();
+        };
+
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        let features = match cmd.parse_provider_request().unwrap() {
+            ProviderRequest::Hello { features, .. } => features,
+            other => panic!("expected hello, got {other:?}"),
+        };
+        send(
+            &mut stream,
+            &encode_ok(
+                cmd.id,
+                &HelloReply {
+                    major: PROTOCOL_MAJOR,
+                    minor: PROTOCOL_MINOR,
+                    features,
+                },
+            )
+            .unwrap(),
+        );
+
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        assert!(matches!(
+            cmd.parse_provider_request().unwrap(),
+            ProviderRequest::Begin
+        ));
+        send(
+            &mut stream,
+            &encode_ok(
+                cmd.id,
+                &BeginReply {
+                    session: "s-uncaptured-pp".into(),
+                },
+            )
+            .unwrap(),
+        );
+        send(
+            &mut stream,
+            &encode_event(&ProviderEvent::TargetUpdated {
+                session: "s-uncaptured-pp".into(),
+                captured: false,
+                target: None,
+                context: None,
+                features: Vec::new(),
+            })
+            .unwrap(),
+        );
+
+        let mut saw_processing = false;
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            match req {
+                ProviderRequest::Status { session, status }
+                    if session == "s-uncaptured-pp"
+                        && status.phase == SessionPhase::Processing =>
+                {
+                    saw_processing = true;
+                }
+                ProviderRequest::Complete {
+                    session,
+                    transcript,
+                    post_process,
+                } if session == "s-uncaptured-pp" => {
+                    assert!(
+                        saw_processing,
+                        "uncaptured local session must remain alive through Processing"
+                    );
+                    assert_eq!(post_process, Some(true));
+                    assert_eq!(transcript.text, "local words");
+                    assert!(!transcript.submit);
+                    send(
+                        &mut stream,
+                        &encode_event(&ProviderEvent::Finished {
+                            session,
+                            applied: false,
+                            transcript: Some(Transcript {
+                                text: "Refined local words.".into(),
+                                submit: true,
+                                acked_edit_revision: None,
+                            }),
+                            message: None,
+                        })
+                        .unwrap(),
+                    );
+                    break;
+                }
+                ProviderRequest::Cancel { .. } => {
+                    panic!("uncaptured local session must not cancel before post-processing");
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (_tone, path, _) = tone_file(16_000);
+    let (_model, config, _) = working_asr_config();
+    let mut daemon = Daemon::start_with_env(
+        &format!("cat {path}"),
+        &["--asr-config", &config],
+        &[("DICTATION_API_HOME", home.path().to_str().unwrap())],
+    );
+
+    daemon.send(r#"{"op":"dictate","backend":"local"}"#);
+    std::thread::sleep(Duration::from_millis(80));
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+
+    let insert = daemon.next_op("insertTranscript");
+    assert_eq!(insert["text"], "Refined local words.");
+    assert_eq!(insert["submit"], true);
+    assert_eq!(daemon.next_op("transcript")["text"], "Refined local words.");
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ddp01_visualization_levels_stay_unclipped_for_conversational_speech() {
+    use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
+    use dictation_api::{
+        ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest,
+        Transport, FEATURE_VISUALIZATION, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::tempdir().unwrap();
+    let sock = home.path().join("provider.sock");
+    let endpoint = home.path().join("endpoint.json");
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::fs::write(
+        &endpoint,
+        serde_json::to_vec(&Endpoint {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+            transport: Transport::Unix,
+            consumer: None,
+            provider: Some(sock.to_string_lossy().into_owned()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Build PCM chunks: silence (-200 dB, which used to latch LevelScale floor
+    // to -60 dB and clip all speech > -40 dB flat to 1.0) followed by repeated
+    // moderate speech (~ -24 dB RMS, amplitude ~2900).
+    let silence_path = home.path().join("silence.raw");
+    std::fs::write(&silence_path, vec![0u8; 2560]).unwrap();
+    let speech_chunk: Vec<u8> = (0..640)
+        .flat_map(|i| (((i as f64 * 0.08).sin() * 2_900.0) as i16).to_le_bytes())
+        .collect();
+    let speech_path = home.path().join("speech.raw");
+    std::fs::write(&speech_path, &speech_chunk).unwrap();
+    let capture_script = home.path().join("capture-viz.sh");
+    std::fs::write(
+        &capture_script,
+        format!(
+            "#!/bin/sh\ncat '{}'\nsleep 0.08\ni=0\nwhile [ \"$i\" -lt 40 ]; do\n  cat '{}'\n  sleep 0.04\n  i=$((i + 1))\ndone\nexec sleep 30\n",
+            silence_path.display(),
+            speech_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&capture_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (got_speech_tx, got_speech_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
+            s.write_all(bytes).unwrap();
+            s.flush().unwrap();
+        };
+
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        let features = match cmd.parse_provider_request().unwrap() {
+            ProviderRequest::Hello { features, .. } => features,
+            other => panic!("expected hello, got {other:?}"),
+        };
+        send(
+            &mut stream,
+            &encode_ok(
+                cmd.id,
+                &HelloReply {
+                    major: PROTOCOL_MAJOR,
+                    minor: PROTOCOL_MINOR,
+                    features,
+                },
+            )
+            .unwrap(),
+        );
+
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        assert!(matches!(
+            cmd.parse_provider_request().unwrap(),
+            ProviderRequest::Begin
+        ));
+        send(
+            &mut stream,
+            &encode_ok(
+                cmd.id,
+                &BeginReply {
+                    session: "s-viz".into(),
+                },
+            )
+            .unwrap(),
+        );
+        send(
+            &mut stream,
+            &encode_event(&ProviderEvent::TargetUpdated {
+                session: "s-viz".into(),
+                captured: true,
+                target: Some(ApplicationInfo {
+                    id: "org.test.viz".into(),
+                    name: "Viz".into(),
+                    icon_png: None,
+                }),
+                context: None,
+                features: vec![FEATURE_VISUALIZATION.into()],
+            })
+            .unwrap(),
+        );
+
+        let mut speech_levels = Vec::new();
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            match req {
+                ProviderRequest::Visualization { session, frame } if session == "s-viz" => {
+                    if frame.level > 0.15 {
+                        speech_levels.push(frame.level);
+                        if speech_levels.len() == 1 {
+                            let _ = got_speech_tx.send(());
+                        }
+                    }
+                }
+                ProviderRequest::Cancel { session, .. } if session == "s-viz" => break,
+                _ => {}
+            }
+        }
+        assert!(
+            !speech_levels.is_empty(),
+            "expected speech visualization frames"
+        );
+        for level in &speech_levels {
+            assert!(
+                *level > 0.20 && *level < 0.95,
+                "moderate speech (-24 dB) must stay unclipped in (0.20, 0.95), got {level}"
+            );
+        }
+    });
+
+    let (_model, config, _) = working_asr_config();
+    let mut daemon = Daemon::start_with_env(
+        capture_script.to_str().unwrap(),
+        &["--asr-config", &config],
+        &[("DICTATION_API_HOME", home.path().to_str().unwrap())],
+    );
+
+    daemon.send(r#"{"op":"dictate","backend":"local"}"#);
+    got_speech_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("speech visualization frame");
+    daemon.send(r#"{"op":"dictateCancel"}"#);
     server.join().unwrap();
 }
 
@@ -1715,6 +2039,141 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
     }
     a.ack(&live_sid, true, None).unwrap();
     assert_eq!(live_daemon.next_op("transcript")["text"], "local words");
+
+    // Real-broker end-to-end DDP 0.1 Rev2 processor pipeline:
+    // 1) Captured local dictation runs through the processor with Consumer DictationContext.
+    // 2) Uncaptured local dictation runs through the processor and returns Finished.transcript.
+    // 3) Cloud dictation (post_process: false) bypasses the processor completely.
+    let processor = dictation_api::Provider::connect_processor(
+        "Test Processor",
+        vec![dictation_api::FEATURE_CONTEXT.into()],
+        Some(&endpoint),
+    )
+    .unwrap();
+    let (proc_stop_tx, proc_stop_rx) = mpsc::channel::<()>();
+    let proc_thread = std::thread::spawn(move || {
+        let mut processed = Vec::new();
+        while proc_stop_rx.try_recv().is_err() {
+            match processor.next_event(Duration::from_millis(50)) {
+                Ok(Some(dictation_api::ProviderEvent::ProcessSession {
+                    session,
+                    transcript,
+                    captured,
+                    context,
+                    ..
+                })) => {
+                    processed.push((
+                        captured,
+                        transcript.text.clone(),
+                        context.as_ref().and_then(|c| c.field_kind.clone()),
+                    ));
+                    let refined = if captured {
+                        dictation_api::Transcript {
+                            text: format!("Refined ({}): {}", context.and_then(|c| c.title).unwrap_or_default(), transcript.text),
+                            submit: false,
+                            acked_edit_revision: None,
+                        }
+                    } else {
+                        dictation_api::Transcript {
+                            text: format!("Uncaptured refined: {}", transcript.text),
+                            submit: true,
+                            acked_edit_revision: None,
+                        }
+                    };
+                    processor.complete(&session, refined).unwrap();
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        processed
+    });
+
+    // 1) Captured local dictation WITH structured DictationContext.
+    focus(std::process::id(), "a");
+    live_daemon.send(r#"{"op":"dictate","backend":"local"}"#);
+    let proc_captured_sid = offer_a(&a);
+    a.accept(
+        &proc_captured_sid,
+        Some(dictation_api::DictationContext {
+            field_kind: Some("code".into()),
+            title: Some("main.rs".into()),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    live_daemon.send(r#"{"op":"dictateEnd"}"#);
+    loop {
+        match next_non_status(&a) {
+            ConsumerEvent::Visualization { .. } | ConsumerEvent::LiveTranscript { .. } => continue,
+            ConsumerEvent::Transcript {
+                session,
+                transcript,
+            } => {
+                assert_eq!(session, proc_captured_sid);
+                assert_eq!(transcript.text, "Refined (main.rs): local words");
+                assert!(!transcript.submit);
+                break;
+            }
+            other => panic!("expected refined captured transcript, got {other:?}"),
+        }
+    }
+    a.ack(&proc_captured_sid, true, None).unwrap();
+    assert_eq!(live_daemon.next_op("transcript")["text"], "local words");
+
+    // 2) Uncaptured local dictation (Consumer declines) -> processor refines
+    //    and daemon emits insertTranscript with refined text + submit: true.
+    live_daemon.send(r#"{"op":"dictate","backend":"local"}"#);
+    let proc_declined_sid = offer_a(&a);
+    a.decline(&proc_declined_sid).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    live_daemon.send(r#"{"op":"dictateEnd"}"#);
+    let insert = live_daemon.next_op("insertTranscript");
+    assert_eq!(insert["text"], "Uncaptured refined: local words");
+    assert_eq!(insert["submit"], true);
+    assert_eq!(
+        live_daemon.next_op("transcript")["text"],
+        "Uncaptured refined: local words"
+    );
+
+    // 3) Captured Wispr Cloud dictation (post_process: false) bypasses the processor.
+    live_daemon.send(r#"{"op":"start","uuid":"cloud-skip-proc"}"#);
+    live_daemon.next_op("started");
+    let cloud_skip_sid = offer_a(&a);
+    a.accept(&cloud_skip_sid, None).unwrap();
+    live_daemon.send(r#"{"op":"stop"}"#);
+    live_daemon.until("done");
+    live_daemon.send(
+        r#"{"op":"cloudTranscript","request":"skip-pp","uuid":"cloud-skip-proc","text":"already cleaned by wispr"}"#,
+    );
+    loop {
+        match next_non_status(&a) {
+            ConsumerEvent::Visualization { .. } => continue,
+            ConsumerEvent::Transcript {
+                session,
+                transcript,
+            } => {
+                assert_eq!(session, cloud_skip_sid);
+                assert_eq!(transcript.text, "already cleaned by wispr");
+                break;
+            }
+            other => panic!("expected un-reprocessed cloud transcript, got {other:?}"),
+        }
+    }
+    a.ack(&cloud_skip_sid, true, None).unwrap();
+    assert_eq!(live_daemon.next_op("cloudDelivery")["applied"], true);
+
+    let _ = proc_stop_tx.send(());
+    let processed = proc_thread.join().unwrap();
+    assert_eq!(
+        processed,
+        vec![
+            (true, "local words".into(), Some("code".into())),
+            (false, "local words".into(), None),
+        ],
+        "processor must run on local sessions (captured + uncaptured) and skip cloud"
+    );
 }
 
 impl Drop for Daemon {

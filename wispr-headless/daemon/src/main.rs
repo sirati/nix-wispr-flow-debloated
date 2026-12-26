@@ -441,6 +441,8 @@ struct Local {
     dictation: asr::Dictation,
     /// The bar's level for this dictation's audio.
     level: bar::LevelScale,
+    /// Unclipped dynamic level meter for DDP visualization frames.
+    viz_level: bar::VizLevelScale,
     destination: destination::Session,
 }
 
@@ -449,6 +451,7 @@ struct CloudCapture {
     id: u64,
     hands_free: bool,
     level: bar::LevelScale,
+    viz_level: bar::VizLevelScale,
     since: Instant,
 }
 
@@ -570,8 +573,9 @@ fn transcribe(
     let commands = commands.clone();
     std::thread::spawn(move || {
         let id = destination.id;
-        let result =
-            deliver_transcript(dictation.finish(), |text| destination.complete(text, false));
+        let result = deliver_transcript(dictation.finish(), |text| {
+            destination.complete_with_post_process(text, false, true)
+        });
         let _ = commands.send(Some(Command::Transcribed {
             result,
             destination: id,
@@ -595,7 +599,7 @@ fn typing_thread(
     cfg: &Config,
     out: &Out,
     commands: mpsc::Sender<Option<Command>>,
-) -> Option<mpsc::Sender<String>> {
+) -> Option<mpsc::Sender<(String, bool)>> {
     let log_out = Out(out.0.clone());
     let log: typing::Log = Arc::new(move |msg| log_out.send(&Event::Log { msg }));
     let mut typist = match typing::Typist::new(cfg.typing.clone(), log.clone()) {
@@ -605,10 +609,10 @@ fn typing_thread(
             return None;
         }
     };
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<(String, bool)>();
     std::thread::spawn(move || {
-        for text in rx {
-            if let Err(e) = typist.type_text(&text) {
+        for (text, submit) in rx {
+            if let Err(e) = typist.type_transcript(&text, submit) {
                 let _ = commands.send(Some(Command::InsertionFailed { text, error: e }));
             }
         }
@@ -1312,10 +1316,10 @@ fn serve(
             Ok(Some(Command::Recover { text, local })) => {
                 recover(text, local, &mut local_notice, pill_tx);
             }
-            Ok(Some(Command::TypeTranscript { text })) => {
+            Ok(Some(Command::TypeTranscript { text, submit })) => {
                 if let Some(typist) = &typist {
-                    if let Err(error) = typist.send(text) {
-                        recover(error.0, true, &mut local_notice, pill_tx);
+                    if let Err(error) = typist.send((text, submit)) {
+                        recover(error.0 .0, true, &mut local_notice, pill_tx);
                     }
                 } else {
                     recover(text, true, &mut local_notice, pill_tx);
@@ -1495,7 +1499,9 @@ fn serve(
                     std::thread::spawn(move || {
                         let result = destination
                             .ok_or_else(|| "no captured dictation session".to_string())
-                            .and_then(|destination| destination.complete(&text, submit));
+                            .and_then(|destination| {
+                                destination.complete_with_post_process(&text, submit, false)
+                            });
                         let _ = commands.send(Some(Command::CloudDelivered { request, result }));
                     });
                 }
@@ -1508,8 +1514,8 @@ fn serve(
             Ok(Some(Command::CloudDelivered { request, result })) => {
                 out.send(&Event::CloudDelivery {
                     request,
-                    fallback: matches!(result, Ok(false)),
-                    applied: matches!(result, Ok(true)),
+                    fallback: matches!(result, Ok(destination::DeliveryOutcome::Fallback(_))),
+                    applied: matches!(result, Ok(destination::DeliveryOutcome::Applied)),
                     error: result.err(),
                 });
             }
@@ -1525,15 +1531,28 @@ fn serve(
                 pending.push_back(control::Input::Transcribed { ok: result.is_ok() });
                 match result {
                     Ok((text, delivery)) => {
-                        match delivery {
-                            Ok(true) => {}
-                            Ok(false) => out.send(&Event::InsertTranscript { text: text.clone() }),
+                        let final_text = match delivery {
+                            Ok(destination::DeliveryOutcome::Applied) => text,
+                            Ok(destination::DeliveryOutcome::Fallback(refined)) => {
+                                let (fallback_text, submit) = match refined {
+                                    Some(t) => (t.text, t.submit),
+                                    None => (text, false),
+                                };
+                                if !fallback_text.is_empty() || submit {
+                                    out.send(&Event::InsertTranscript {
+                                        text: fallback_text.clone(),
+                                        submit,
+                                    });
+                                }
+                                fallback_text
+                            }
                             Err(error) => {
                                 log(format!("delivering local dictation failed: {error}"));
                                 recover(text.clone(), true, &mut local_notice, pill_tx);
+                                text
                             }
-                        }
-                        out.send(&Event::Transcript { text });
+                        };
+                        out.send(&Event::Transcript { text: final_text });
                     }
                     Err(error) => {
                         log(format!("local transcription failed: {error}"));
@@ -1700,7 +1719,7 @@ fn serve(
                             }
                             let commands = internal.clone();
                             std::thread::spawn(move || {
-                                let result = destination.complete(&text, false);
+                                let result = destination.complete_with_post_process(&text, false, true);
                                 let _ = commands.send(Some(Command::AlternativeDelivered {
                                     id,
                                     text,
@@ -1735,22 +1754,37 @@ fn serve(
                 text,
                 result,
             })) => {
-                match result {
-                    Ok(true) => {}
-                    Ok(false) => out.send(&Event::InsertTranscript { text: text.clone() }),
+                let final_text = match result {
+                    Ok(destination::DeliveryOutcome::Applied) => text,
+                    Ok(destination::DeliveryOutcome::Fallback(refined)) => {
+                        let (fallback_text, submit) = match refined {
+                            Some(t) => (t.text, t.submit),
+                            None => (text, false),
+                        };
+                        if !fallback_text.is_empty() || submit {
+                            out.send(&Event::InsertTranscript {
+                                text: fallback_text.clone(),
+                                submit,
+                            });
+                        }
+                        fallback_text
+                    }
                     Err(error) => {
                         log(format!("delivering local alternative failed: {error}"));
                         recover(text.clone(), true, &mut local_notice, pill_tx);
+                        text
                     }
-                }
-                out.send(&Event::Transcript { text });
+                };
+                out.send(&Event::Transcript { text: final_text });
             }
         }
         if let Some(capture) = cloud_capture.as_mut() {
             match capture.recording.poll_pcm(Duration::ZERO) {
                 Ok(pcm) => {
                     if !pcm.is_empty() {
-                        let level = capture.level.level(recorder::volume_db(&pcm));
+                        let db = recorder::volume_db(&pcm);
+                        let level = capture.level.level(db);
+                        let viz_level = capture.viz_level.level(db);
                         cloud.feed(capture.id, &pcm);
                         let _ = pill_tx.send(PillCommand::Level(level));
                         if let Some(destination) = cloud
@@ -1758,7 +1792,7 @@ fn serve(
                             .get(&capture.id)
                             .and_then(|j| j.destination.as_ref())
                         {
-                            destination.level(level);
+                            destination.level(viz_level);
                         }
                     }
                 }
@@ -1776,9 +1810,11 @@ fn serve(
                 Ok(pcm) if pcm.is_empty() => {}
                 Ok(pcm) => {
                     if ctl.local_recording() && !ctl.wispr_owns_bar() {
-                        let level = l.level.level(recorder::volume_db(&pcm));
+                        let db = recorder::volume_db(&pcm);
+                        let level = l.level.level(db);
+                        let viz_level = l.viz_level.level(db);
                         let _ = pill_tx.send(PillCommand::Level(level));
-                        l.destination.level(level);
+                        l.destination.level(viz_level);
                     }
                     l.dictation.feed(&pcm);
                 }
@@ -2055,6 +2091,7 @@ fn start_cloud(e: &mut Effects, hands_free: bool) -> Option<control::Input> {
                 id,
                 hands_free,
                 level: bar::LevelScale::new(),
+                viz_level: bar::VizLevelScale::new(),
                 since: Instant::now(),
             });
             let _ = e.pill_tx.send(PillCommand::Destination(icon));
@@ -2136,6 +2173,7 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
                         recording: r,
                         dictation,
                         level: bar::LevelScale::new(),
+                        viz_level: bar::VizLevelScale::new(),
                         destination,
                     });
                     let _ = e.pill_tx.send(PillCommand::Local);

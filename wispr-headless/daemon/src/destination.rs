@@ -15,10 +15,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// `Ok(true)`: acknowledged by the captured app (or no speech to deliver);
-/// `Ok(false)`: uncaptured session, ordinary OS typing/clipboard fallback allowed;
+/// Outcome of completing a dictation session with the Broker.
+/// - `Applied`: acknowledged by the captured app (or no speech / processor-cancelled);
+///   do not type.
+/// - `Fallback(refined)`: uncaptured session (`applied: false`); ordinary OS typing or
+///   clipboard fallback is allowed, using `refined` when a DDP `"processor"` stage
+///   refined the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    Applied,
+    Fallback(Option<Transcript>),
+}
+
+/// `Ok(DeliveryOutcome::Applied)`: acknowledged by the captured app (or no speech to deliver);
+/// `Ok(DeliveryOutcome::Fallback(refined))`: uncaptured session, ordinary OS typing/clipboard
+///   fallback allowed (using `refined` when present);
 /// `Err(msg)`: fail-closed delivery error (never fall back to global typing).
-pub type Delivery = Result<bool, String>;
+pub type Delivery = Result<DeliveryOutcome, String>;
 
 static NEXT_LOCAL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -28,8 +41,12 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 /// Bound outbound `visualization` frames strictly below `MAX_VISUALIZATION_HZ` (30 Hz).
 const MIN_VISUALIZATION_INTERVAL: Duration = Duration::from_millis(34);
 
-/// Safety deadline for `Delivering` (> `OFFER_TIMEOUT` 5 s + `DELIVERY_TIMEOUT` 10 s).
+/// Safety deadline for `Delivering` without post-processing (> `OFFER_TIMEOUT` 5 s + `DELIVERY_TIMEOUT` 10 s).
 const DELIVERY_SAFETY_TIMEOUT: Duration = Duration::from_secs(18);
+
+/// Safety deadline for `Delivering` when `post_process` is enabled (covers processor
+/// stages plus `OFFER_TIMEOUT` + `DELIVERY_TIMEOUT`).
+const POST_PROCESS_DELIVERY_SAFETY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Maximum DDP 0.1 `PositiveSafeInt` (`2^53 - 1`).
 const MAX_LIVE_REVISION: u64 = 9_007_199_254_740_991;
@@ -428,12 +445,25 @@ impl Session {
         });
     }
 
-    /// Consumes the session and delivers the final transcript.
+    /// Consumes the session and delivers the final transcript with Broker
+    /// post-processing enabled (`post_process: true`).
+    #[cfg(test)]
+    pub fn complete(self, text: &str, submit: bool) -> Delivery {
+        self.complete_with_post_process(text, submit, true)
+    }
+
+    /// Consumes the session and delivers the final transcript, explicitly
+    /// signaling whether separate DDP `"processor"` stages should run.
     ///
     /// Per RFC §5.4.4:
     /// - Empty text with `submit == true` is valid and sent via `complete`.
     /// - Empty text with `submit == false` cancels with `code: "no_speech"`.
-    pub fn complete(mut self, text: &str, submit: bool) -> Delivery {
+    pub fn complete_with_post_process(
+        mut self,
+        text: &str,
+        submit: bool,
+        post_process: bool,
+    ) -> Delivery {
         self.finished = true;
         if text.trim().is_empty() && !submit {
             let _ = self.inner.tx.send(WorkerMsg::Cancel {
@@ -441,7 +471,7 @@ impl Session {
                 code: Some(ended_codes::NO_SPEECH.into()),
                 message: None,
             });
-            return Ok(true);
+            return Ok(DeliveryOutcome::Applied);
         }
         let final_text = if text.trim().is_empty() {
             String::new()
@@ -456,7 +486,9 @@ impl Session {
                 transcript: Transcript {
                     text: final_text,
                     submit,
+                    acked_edit_revision: None,
                 },
+                post_process,
                 reply: reply_tx,
             })
             .map_err(|_| "dictation broker worker stopped".to_string())?;
@@ -513,6 +545,7 @@ enum WorkerMsg {
     Complete {
         local_id: u64,
         transcript: Transcript,
+        post_process: bool,
         reply: mpsc::Sender<Delivery>,
     },
     Cancel {
@@ -713,7 +746,7 @@ impl Worker {
                     to_remove.push(local_id);
                 }
             } else if let Some(reply) = session.delivery_reply.take() {
-                let _ = reply.send(Ok(false));
+                let _ = reply.send(Ok(DeliveryOutcome::Fallback(None)));
                 to_remove.push(local_id);
             }
         }
@@ -852,7 +885,7 @@ impl Worker {
                 }
                 if let Some(reply) = session.delivery_reply.take() {
                     let result = if session.routing == RoutingState::Uncaptured {
-                        Ok(false)
+                        Ok(DeliveryOutcome::Fallback(None))
                     } else {
                         Err("dictation delivery acknowledgement timed out".into())
                     };
@@ -1025,8 +1058,9 @@ impl Worker {
             WorkerMsg::Complete {
                 local_id,
                 transcript,
+                post_process,
                 reply,
-            } => self.on_complete(local_id, transcript, reply),
+            } => self.on_complete(local_id, transcript, post_process, reply),
             WorkerMsg::Cancel {
                 local_id,
                 code,
@@ -1309,6 +1343,7 @@ impl Worker {
             revision,
             stable: stable.clone(),
             tentative: tentative.clone(),
+            acked_edit_revision: None,
         };
         match provider.live_transcript(&broker_id, transcript) {
             Ok(()) => {
@@ -1330,7 +1365,7 @@ impl Worker {
         let Some(provider) = self.provider.clone() else {
             return;
         };
-        let action = {
+        let broker_id = {
             let Some(session) = self.sessions.get_mut(&local_id) else {
                 return;
             };
@@ -1346,35 +1381,16 @@ impl Worker {
             {
                 return;
             }
-            // RFC §7.4: once capture ends on a confirmed uncaptured session,
-            // cancel it cleanly rather than heartbeating or transmitting text.
-            if status.phase == SessionPhase::Processing
-                && session.routing == RoutingState::Uncaptured
-            {
-                session.broker_id = None;
-                session.phase = ManagedPhase::Done;
+            // Keep uncaptured sessions alive through Processing so local ASR
+            // `complete(post_process: true)` can run separate DDP processor stages.
+            if status.phase == SessionPhase::Processing {
+                session.phase = ManagedPhase::Processing;
                 session.pending_level = None;
-                session.latest_live = None;
                 session.sync_live_enabled();
-                self.by_broker_id.remove(&broker_id);
-                Some((broker_id, true))
-            } else {
-                if status.phase == SessionPhase::Processing {
-                    session.phase = ManagedPhase::Processing;
-                    session.pending_level = None;
-                    session.sync_live_enabled();
-                }
-                Some((broker_id, false))
             }
+            broker_id
         };
 
-        let Some((broker_id, cancel_uncaptured)) = action else {
-            return;
-        };
-        if cancel_uncaptured {
-            let _ = provider.cancel(&broker_id, None, None);
-            return;
-        }
         status.message = status.message.map(|m| sanitize_diag(&m));
         match provider.status(&broker_id, status) {
             Ok(()) => {
@@ -1445,6 +1461,7 @@ impl Worker {
         &mut self,
         local_id: u64,
         transcript: Transcript,
+        post_process: bool,
         reply: mpsc::Sender<Delivery>,
     ) {
         let Some(session) = self.sessions.get_mut(&local_id) else {
@@ -1459,7 +1476,12 @@ impl Worker {
             return;
         }
 
-        if session.routing == RoutingState::Uncaptured {
+        // RFC §7.4: when an uncaptured session needs no post-processing (e.g.
+        // Wispr Cloud), cancel it cleanly without sending private text through
+        // the Broker. Also fall back immediately if no Broker session is bound.
+        if session.routing == RoutingState::Uncaptured
+            && (!post_process || session.broker_id.is_none() || self.provider.is_none())
+        {
             session.live_enabled.store(false, Ordering::Release);
             let broker_id = session.broker_id.take();
             let cancel_needed = matches!(
@@ -1475,7 +1497,7 @@ impl Worker {
                     }
                 }
             }
-            let _ = reply.send(Ok(false));
+            let _ = reply.send(Ok(DeliveryOutcome::Fallback(None)));
             return;
         }
 
@@ -1493,7 +1515,7 @@ impl Worker {
         };
 
         session.live_enabled.store(false, Ordering::Release);
-        match provider.complete(&broker_id, transcript) {
+        match provider.complete_with_options(&broker_id, transcript, Some(post_process)) {
             Ok(()) => {
                 if let Some(session) = self.sessions.get_mut(&local_id) {
                     session.phase = ManagedPhase::Delivering;
@@ -1501,13 +1523,25 @@ impl Worker {
                     session.latest_live = None;
                     session.sync_live_enabled();
                     session.delivery_reply = Some(reply);
-                    session.delivery_deadline = Some(Instant::now() + DELIVERY_SAFETY_TIMEOUT);
+                    let timeout = if post_process {
+                        POST_PROCESS_DELIVERY_SAFETY_TIMEOUT
+                    } else {
+                        DELIVERY_SAFETY_TIMEOUT
+                    };
+                    session.delivery_deadline = Some(Instant::now() + timeout);
                 }
             }
             Err(ApiClientError::Broker(err)) => {
                 self.by_broker_id.remove(&broker_id);
-                self.sessions.remove(&local_id);
-                let _ = reply.send(Err(err.to_string()));
+                let uncaptured = self
+                    .sessions
+                    .remove(&local_id)
+                    .is_some_and(|s| s.routing == RoutingState::Uncaptured);
+                if uncaptured {
+                    let _ = reply.send(Ok(DeliveryOutcome::Fallback(None)));
+                } else {
+                    let _ = reply.send(Err(err.to_string()));
+                }
             }
             Err(err) => {
                 if let Some(session) = self.sessions.get_mut(&local_id) {
@@ -1646,7 +1680,7 @@ impl Worker {
                 } else {
                     None
                 };
-                let (cancel_uncaptured_processing, should_flush_live) = {
+                let should_flush_live = {
                     let Some(session) = self.sessions.get_mut(&local_id) else {
                         return;
                     };
@@ -1661,7 +1695,7 @@ impl Worker {
                         *session.context.lock().unwrap() = new_ctx;
                         *session.icon.lock().unwrap() = decoded_icon.clone();
                         session.sync_live_enabled();
-                        (false, session.has_feature(FEATURE_LIVE_TRANSCRIPT))
+                        session.has_feature(FEATURE_LIVE_TRANSCRIPT)
                     } else {
                         session.routing = RoutingState::Uncaptured;
                         session.active_features.clear();
@@ -1669,23 +1703,10 @@ impl Worker {
                         session.latest_live = None;
                         *session.context.lock().unwrap() = None;
                         *session.icon.lock().unwrap() = None;
-                        let cancel = if session.phase == ManagedPhase::Processing {
-                            session.broker_id = None;
-                            session.phase = ManagedPhase::Done;
-                            true
-                        } else {
-                            false
-                        };
                         session.sync_live_enabled();
-                        (cancel, false)
+                        false
                     }
                 };
-                if cancel_uncaptured_processing {
-                    self.by_broker_id.remove(&broker_id);
-                    if let Some(provider) = self.provider.as_ref() {
-                        let _ = provider.cancel(&broker_id, None, None);
-                    }
-                }
                 if should_flush_live {
                     self.flush_live_transcript(local_id);
                 }
@@ -1721,9 +1742,11 @@ impl Worker {
                     }
                 }
             }
+            ProviderEvent::ProcessSession { .. } | ProviderEvent::LiveTranscriptEdit { .. } => {}
             ProviderEvent::Finished {
                 session: broker_id,
                 applied,
+                transcript,
                 message,
             } => {
                 let Some(local_id) = self.by_broker_id.remove(&broker_id) else {
@@ -1732,12 +1755,12 @@ impl Worker {
                 if let Some(mut session) = self.sessions.remove(&local_id) {
                     session.live_enabled.store(false, Ordering::Release);
                     let result = if applied {
-                        Ok(true)
+                        Ok(DeliveryOutcome::Applied)
                     } else if session.routing == RoutingState::Captured {
                         Err(message
                             .unwrap_or_else(|| "application did not apply dictation".into()))
                     } else {
-                        Ok(false)
+                        Ok(DeliveryOutcome::Fallback(transcript))
                     };
                     if let Some(reply) = session.delivery_reply.take() {
                         let _ = reply.send(result);
@@ -1769,7 +1792,14 @@ impl Worker {
                         .unwrap_or_else(|| format!("dictation session ended ({code})"));
                     if let Some(reply) = session.delivery_reply.take() {
                         let result = if session.routing == RoutingState::Uncaptured {
-                            Ok(false)
+                            if matches!(
+                                code.as_str(),
+                                ended_codes::USER_CANCELLED | ended_codes::NO_SPEECH
+                            ) {
+                                Ok(DeliveryOutcome::Applied)
+                            } else {
+                                Ok(DeliveryOutcome::Fallback(None))
+                            }
                         } else {
                             Err(err_msg)
                         };
@@ -1840,6 +1870,7 @@ mod tests {
     enum Scenario {
         Accepted,
         Declined,
+        DeclinedProcessed,
         Rejected,
         Disconnect,
         LostOffer,
@@ -1953,7 +1984,8 @@ mod tests {
                                 );
                                 return;
                             }
-                            let captured = !matches!(scenario, Scenario::Declined);
+                            let captured =
+                                !matches!(scenario, Scenario::Declined | Scenario::DeclinedProcessed);
                             write_all(
                                 &mut stream,
                                 &encode_event(&ProviderEvent::TargetUpdated {
@@ -1984,11 +2016,25 @@ mod tests {
                             if matches!(scenario, Scenario::Disconnect) {
                                 return;
                             }
+                            let applied = !matches!(
+                                scenario,
+                                Scenario::Rejected
+                                    | Scenario::Declined
+                                    | Scenario::DeclinedProcessed
+                            );
+                            let refined = matches!(scenario, Scenario::DeclinedProcessed).then(
+                                || Transcript {
+                                    text: "refined fallback".into(),
+                                    submit: true,
+                                    acked_edit_revision: None,
+                                },
+                            );
                             write_all(
                                 &mut stream,
                                 &encode_event(&ProviderEvent::Finished {
                                     session,
-                                    applied: !matches!(scenario, Scenario::Rejected),
+                                    applied,
+                                    transcript: refined,
                                     message: matches!(scenario, Scenario::Rejected)
                                         .then(|| "field destroyed".into()),
                                 })
@@ -2068,11 +2114,17 @@ mod tests {
             ProviderRequest::Visualization { session, frame }
                 if session == "s-1" && (frame.level - 0.4).abs() < 1e-6 && frame.bands.is_none()
         ));
-        assert_eq!(session.complete("direct dictation", true), Ok(true));
+        assert_eq!(
+            session.complete("direct dictation", true),
+            Ok(DeliveryOutcome::Applied)
+        );
         assert!(matches!(
             broker.request(),
-            ProviderRequest::Complete { session, transcript }
-                if session == "s-1" && transcript.text == "direct dictation" && transcript.submit
+            ProviderRequest::Complete {
+                session,
+                transcript,
+                post_process: Some(true),
+            } if session == "s-1" && transcript.text == "direct dictation" && transcript.submit
         ));
         drop(client);
     }
@@ -2087,18 +2139,21 @@ mod tests {
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
         assert!(matches!(broker.request(), ProviderRequest::Begin));
-        assert_eq!(session.complete("   ", true), Ok(true));
+        assert_eq!(session.complete("   ", true), Ok(DeliveryOutcome::Applied));
         assert!(matches!(
             broker.request(),
-            ProviderRequest::Complete { session, transcript }
-                if session == "s-1" && transcript.text.is_empty() && transcript.submit
+            ProviderRequest::Complete {
+                session,
+                transcript,
+                post_process: Some(true),
+            } if session == "s-1" && transcript.text.is_empty() && transcript.submit
         ));
 
         // 2. Empty text with submit=false MUST call cancel(code: "no_speech").
         let session2 = client.begin();
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(broker.request(), ProviderRequest::Begin));
-        assert_eq!(session2.complete("  ", false), Ok(true));
+        assert_eq!(session2.complete("  ", false), Ok(DeliveryOutcome::Applied));
         assert!(matches!(
             broker.request(),
             ProviderRequest::Cancel { session, code, .. }
@@ -2123,7 +2178,10 @@ mod tests {
         let start = Instant::now();
         session.level(0.8);
         assert!(start.elapsed() < Duration::from_millis(100));
-        assert_eq!(session.complete("still recording", false), Ok(true));
+        assert_eq!(
+            session.complete("still recording", false),
+            Ok(DeliveryOutcome::Applied)
+        );
         drop(client);
     }
 
@@ -2137,7 +2195,10 @@ mod tests {
             |_| {},
         );
         let session = client.begin();
-        assert_eq!(session.complete("ordinary", false), Ok(false));
+        assert_eq!(
+            session.complete("ordinary", false),
+            Ok(DeliveryOutcome::Fallback(None))
+        );
         drop(client);
 
         let broker = MockBroker::new(Scenario::Declined);
@@ -2148,7 +2209,66 @@ mod tests {
             _ => panic!("expected destination event"),
         };
         assert!(icon.is_none());
-        assert_eq!(session.complete("ordinary", false), Ok(false));
+        assert_eq!(
+            session.complete("ordinary", false),
+            Ok(DeliveryOutcome::Fallback(None))
+        );
+        drop(client);
+    }
+
+    #[test]
+    fn post_process_flag_routes_local_and_cloud_and_returns_uncaptured_refined_transcript() {
+        // 1. Captured cloud dictation sends post_process: false.
+        let broker = MockBroker::new(Scenario::Accepted);
+        let (client, events) = broker.client();
+        let cloud_session = client.begin();
+        let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
+        assert!(matches!(broker.request(), ProviderRequest::Begin));
+        assert_eq!(
+            cloud_session.complete_with_post_process("already cleaned", false, false),
+            Ok(DeliveryOutcome::Applied)
+        );
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Complete {
+                session,
+                transcript,
+                post_process: Some(false),
+            } if session == "s-1" && transcript.text == "already cleaned"
+        ));
+        drop(client);
+
+        // 2. Uncaptured local dictation stays alive through Processing, sends
+        //    complete(post_process: true), and returns the refined transcript.
+        let processed = MockBroker::new(Scenario::DeclinedProcessed);
+        let (client, events) = processed.client();
+        let local_session = client.begin();
+        let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(processed.request(), ProviderRequest::Hello { .. }));
+        assert!(matches!(processed.request(), ProviderRequest::Begin));
+        local_session.processing_with(status_codes::TRANSCRIBING);
+        assert!(matches!(
+            processed.request(),
+            ProviderRequest::Status { session, status }
+                if session == "s-1" && status.phase == SessionPhase::Processing
+        ));
+        assert_eq!(
+            local_session.complete_with_post_process("raw local", false, true),
+            Ok(DeliveryOutcome::Fallback(Some(Transcript {
+                text: "refined fallback".into(),
+                submit: true,
+                acked_edit_revision: None,
+            })))
+        );
+        assert!(matches!(
+            processed.request(),
+            ProviderRequest::Complete {
+                session,
+                transcript,
+                post_process: Some(true),
+            } if session == "s-1" && transcript.text == "raw local"
+        ));
         drop(client);
     }
 
@@ -2184,7 +2304,7 @@ mod tests {
         let session = client.begin();
         session.processing_with(status_codes::UPLOADING);
         session.level(0.9);
-        assert_eq!(session.complete("short", false), Ok(true));
+        assert_eq!(session.complete("short", false), Ok(DeliveryOutcome::Applied));
         assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
         assert!(matches!(broker.request(), ProviderRequest::Begin));
         assert!(matches!(
@@ -2237,7 +2357,7 @@ mod tests {
             .recv_timeout(Duration::from_millis(1200))
             .expect("heartbeat during Processing");
         assert!(matches!(hb, ProviderRequest::Heartbeat { session } if session == "s-1"));
-        assert_eq!(session.complete("done", false), Ok(true));
+        assert_eq!(session.complete("done", false), Ok(DeliveryOutcome::Applied));
         assert!(matches!(broker.request(), ProviderRequest::Complete { .. }));
         // No further heartbeats after complete.
         assert!(broker
@@ -2411,8 +2531,11 @@ mod tests {
             let cmd = parse_raw_command(&frame).unwrap();
             assert!(matches!(
                 cmd.parse_provider_request().unwrap(),
-                ProviderRequest::Complete { session, transcript }
-                    if session == "s-start" && transcript.text == "transferred"
+                ProviderRequest::Complete {
+                    session,
+                    transcript,
+                    ..
+                } if session == "s-start" && transcript.text == "transferred"
             ));
             write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
             write_all(
@@ -2420,6 +2543,7 @@ mod tests {
                 &encode_event(&ProviderEvent::Finished {
                     session: "s-start".into(),
                     applied: true,
+                    transcript: None,
                     message: None,
                 })
                 .unwrap(),
@@ -2475,7 +2599,10 @@ mod tests {
         }
         assert!(client.resolve_end(session.id, 2, true, None, None).is_ok());
 
-        assert_eq!(session.complete("transferred", false), Ok(true));
+        assert_eq!(
+            session.complete("transferred", false),
+            Ok(DeliveryOutcome::Applied)
+        );
         drop(client);
         server.join().unwrap();
     }
@@ -2531,21 +2658,28 @@ mod tests {
                     && transcript.tentative.is_empty()
         ));
 
-        assert_eq!(session.complete("Hello world.", false), Ok(true));
+        assert_eq!(
+            session.complete("Hello world.", false),
+            Ok(DeliveryOutcome::Applied)
+        );
         assert!(matches!(broker.request(), ProviderRequest::Complete { .. }));
         drop(client);
     }
 
     #[test]
     fn live_transcript_suppressed_without_feature_or_uncaptured_and_flushed_on_claim() {
-        // 1. Declined (uncaptured) session MUST never send live_transcript.
+        // 1. Declined (uncaptured) session without post-processing MUST never
+        //    send live_transcript and cancels cleanly without transmitting text.
         let declined = MockBroker::new(Scenario::Declined);
         let (client, events) = declined.client();
         let session = client.begin();
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!session.wants_live_transcript());
         session.live_transcript("private", "");
-        assert_eq!(session.complete("private", false), Ok(false));
+        assert_eq!(
+            session.complete_with_post_process("private", false, false),
+            Ok(DeliveryOutcome::Fallback(None))
+        );
         assert!(matches!(declined.request(), ProviderRequest::Hello { .. }));
         assert!(matches!(declined.request(), ProviderRequest::Begin));
         assert!(matches!(declined.request(), ProviderRequest::Cancel { .. }));
@@ -2675,6 +2809,7 @@ mod tests {
                 &encode_event(&ProviderEvent::Finished {
                     session: "s-claim".into(),
                     applied: true,
+                    transcript: None,
                     message: None,
                 })
                 .unwrap(),
@@ -2699,7 +2834,10 @@ mod tests {
         stage_tx.send(()).unwrap();
         let _ = ev_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(session.wants_live_transcript());
-        assert_eq!(session.complete("buffered text", false), Ok(true));
+        assert_eq!(
+            session.complete("buffered text", false),
+            Ok(DeliveryOutcome::Applied)
+        );
         drop(client);
         server.join().unwrap();
     }

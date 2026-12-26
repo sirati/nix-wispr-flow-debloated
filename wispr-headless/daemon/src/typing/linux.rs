@@ -111,6 +111,23 @@ impl Typist {
         copy(&self.wl_copy, text)?;
         uinput.ctrl_v(keymap)
     }
+
+    pub fn press_enter(&mut self) -> Result<(), String> {
+        let keymap = match &self.x {
+            Some(x) => Some(x.keymap()?),
+            None => None,
+        };
+        if self.wayland {
+            return self
+                .uinput
+                .as_mut()
+                .ok_or("submitting on Wayland needs /dev/uinput")?
+                .press_enter(keymap.as_ref());
+        }
+        let x = self.x.as_ref().ok_or("submitting on X11 needs X")?;
+        let keymap = keymap.ok_or("submitting on X11 needs a keyboard layout")?;
+        x.press_enter(&keymap)
+    }
 }
 
 fn copy(wl_copy: &str, text: &str) -> Result<(), String> {

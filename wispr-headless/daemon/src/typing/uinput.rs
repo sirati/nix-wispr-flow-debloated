@@ -98,4 +98,11 @@ impl Uinput {
         let _ = self.key(control, false);
         pressed
     }
+
+    /// Plain Return (without Shift), to submit an uncaptured dictation.
+    pub fn press_enter(&mut self, keymap: Option<&Keymap>) -> Result<(), String> {
+        self.wait_until_ready();
+        let enter = keymap.map_or(28 + EVDEV_OFFSET, Keymap::enter);
+        self.key(enter, true).and_then(|()| self.key(enter, false))
+    }
 }

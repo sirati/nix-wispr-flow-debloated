@@ -194,4 +194,19 @@ impl X {
         }
         Ok(())
     }
+
+    /// Plain Return (without Shift), to submit an uncaptured dictation.
+    pub fn press_enter(&self, keymap: &Keymap) -> Result<(), String> {
+        if !self.xtest {
+            return Err("the X server has no XTEST".into());
+        }
+        self.stroke(
+            Stroke {
+                keycode: keymap.enter(),
+                shift: false,
+                level3: false,
+            },
+            keymap,
+        )
+    }
 }

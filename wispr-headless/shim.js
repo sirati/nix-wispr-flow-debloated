@@ -1266,7 +1266,11 @@ function build(electron) {
         // The broker already declined this session. Reuse Wispr's editable
         // input check before ordinary typing so a transcript cannot disappear.
         Promise.resolve().then(() => globalThis.wisprHeadlessTextBoxInfo?.()).then((info) => {
-          daemon?.send({ op: info?.isEditable && !info.couldNotGetTextBoxInfo ? "typeTranscript" : "recover", text: String(msg.text), local: true });
+          if (info?.isEditable && !info.couldNotGetTextBoxInfo) {
+            daemon?.send({ op: "typeTranscript", text: String(msg.text), ...(msg.submit ? { submit: true } : {}) });
+          } else {
+            daemon?.send({ op: "recover", text: String(msg.text), local: true });
+          }
         }, () => daemon?.send({ op: "recover", text: String(msg.text), local: true }));
         break;
       case "ready":

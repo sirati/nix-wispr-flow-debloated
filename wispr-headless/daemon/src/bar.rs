@@ -195,6 +195,77 @@ impl LevelScale {
     }
 }
 
+/// Unclipped dynamic audio meter for DDP `VisualizationFrame.level`.
+///
+/// Tracks an ambient noise floor (-55 dB initial, down to -60 dB, rising slowly
+/// up to -42 dB in noisy rooms) and an adaptive speech ceiling (-15 dB initial,
+/// rising immediately to peaks up to 0 dBFS and decaying slowly back to -15 dB)
+/// with headroom toward 0 dBFS and a minimum 38 dB dynamic span. A soft noise
+/// gate near the floor keeps ambient noise calm near 0 while conversational
+/// speech modulates smoothly across ~0.20..0.95 without saturating flat at 1.0.
+pub struct VizLevelScale {
+    floor: f64,
+    ceiling: f64,
+}
+
+impl Default for VizLevelScale {
+    fn default() -> VizLevelScale {
+        VizLevelScale::new()
+    }
+}
+
+impl VizLevelScale {
+    const INIT_FLOOR: f64 = -55.0;
+    const MIN_FLOOR: f64 = -60.0;
+    const MAX_FLOOR: f64 = -42.0;
+    const INIT_CEILING: f64 = -15.0;
+    const MAX_CEILING: f64 = 0.0;
+    const MIN_SPAN: f64 = 38.0;
+    const HEADROOM_FRACTION: f64 = 0.25;
+    const NOISE_GATE: f64 = 0.08;
+    const GATE_OUTPUT: f64 = 0.04;
+
+    pub fn new() -> VizLevelScale {
+        VizLevelScale {
+            floor: Self::INIT_FLOOR,
+            ceiling: Self::INIT_CEILING,
+        }
+    }
+
+    pub fn level(&mut self, db: f64) -> f64 {
+        if !db.is_finite() || db <= -100.0 {
+            return 0.0;
+        }
+        if db < self.floor {
+            let target = db.max(Self::MIN_FLOOR);
+            self.floor =
+                (self.floor * 0.85 + target * 0.15).clamp(Self::MIN_FLOOR, Self::MAX_FLOOR);
+        } else if db <= Self::MAX_FLOOR {
+            let target = db.min(Self::MAX_FLOOR);
+            self.floor =
+                (self.floor * 0.992 + target * 0.008).clamp(Self::MIN_FLOOR, Self::MAX_FLOOR);
+        }
+
+        if db > self.ceiling {
+            self.ceiling = db.min(Self::MAX_CEILING);
+        } else {
+            self.ceiling =
+                (self.ceiling * 0.995 + Self::INIT_CEILING * 0.005).max(Self::INIT_CEILING);
+        }
+
+        let effective_ceiling = self.ceiling * (1.0 - Self::HEADROOM_FRACTION);
+        let span = (effective_ceiling - self.floor).max(Self::MIN_SPAN);
+        let raw = ((db - self.floor) / span).clamp(0.0, 1.0);
+        if raw < Self::NOISE_GATE {
+            let t = raw / Self::NOISE_GATE;
+            Self::GATE_OUTPUT * t * t
+        } else {
+            let u = (raw - Self::NOISE_GATE) / (1.0 - Self::NOISE_GATE);
+            (Self::GATE_OUTPUT + (1.0 - Self::GATE_OUTPUT) * u.powf(1.05)).clamp(0.0, 1.0)
+        }
+    }
+}
+
 /// Alpha of spinner bar `i` (0..8) at `t` seconds: each fades from .88 to .15
 /// over 1.1 s, bar i starting (7 - i) x 0.1375 s into the loop.
 pub fn spinner_alpha(t: f64, i: usize) -> f64 {
@@ -2032,6 +2103,70 @@ mod tests {
         assert_eq!(s.level(-200.0), 0.0);
         assert!((s.level(-50.0) - 0.5).abs() < 1e-9);
         assert_eq!(s.level(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn viz_level_scale_gates_room_noise_and_keeps_speech_unclipped() {
+        let mut s = VizLevelScale::new();
+        assert_eq!(s.level(f64::NAN), 0.0);
+        assert_eq!(s.level(f64::NEG_INFINITY), 0.0);
+        assert_eq!(s.level(f64::INFINITY), 0.0);
+        assert_eq!(s.level(-200.0), 0.0);
+        assert_eq!(s.level(-100.0), 0.0);
+
+        // Quiet ambient room noise (-58..-52 dB), including after brief -60 dB
+        // dips, stays calm and below 0.12.
+        for &db in &[-60.0, -58.0, -56.0, -55.0, -53.0, -52.0, -58.0, -52.0] {
+            let v = s.level(db);
+            assert!(v < 0.12, "quiet noise {db} dB produced {v}");
+        }
+
+        // Normal conversational speech (-32, -24, -16 dB) produces distinct,
+        // strictly increasing unclipped values in 0.20..0.95 (never flat 1.0).
+        let soft = s.level(-32.0);
+        let medium = s.level(-24.0);
+        let strong = s.level(-16.0);
+        assert!(
+            (0.20..=0.95).contains(&soft)
+                && (0.20..=0.95).contains(&medium)
+                && (0.20..=0.95).contains(&strong),
+            "speech levels out of unclipped range: soft={soft}, medium={medium}, strong={strong}"
+        );
+        assert!(
+            soft < medium && medium < strong && strong < 1.0,
+            "speech levels must be strictly increasing and unclipped: {soft}, {medium}, {strong}"
+        );
+
+        // Loud shout (-2 dB) approaches 1.0; true clipping (0 dBFS) reaches 1.0.
+        let shout = s.level(-2.0);
+        assert!(shout > 0.90 && shout <= 1.0, "shout {shout}");
+        assert_eq!(s.level(0.0), 1.0);
+    }
+
+    #[test]
+    fn viz_level_scale_adapts_floor_in_noisy_room_and_decays_ceiling() {
+        let mut s = VizLevelScale::new();
+        // Sustained noisy room at -45 dB slowly raises floor (capped at -42 dB)
+        // without collapsing dynamic range below 38 dB.
+        for _ in 0..400 {
+            let _ = s.level(-45.0);
+        }
+        assert!(s.floor <= -42.0 && s.floor > -50.0, "floor {}", s.floor);
+        assert!(s.level(-45.0) < 0.06);
+        let speech = s.level(-24.0);
+        assert!(
+            (0.20..=0.95).contains(&speech),
+            "speech in noisy room: {speech}"
+        );
+
+        // Peak at -2 dB raises ceiling immediately, then decays slowly back
+        // toward -15 dB during subsequent quieter audio.
+        let _ = s.level(-2.0);
+        assert!((s.ceiling - (-2.0)).abs() < 1e-9);
+        for _ in 0..600 {
+            let _ = s.level(-30.0);
+        }
+        assert!(s.ceiling < -10.0 && s.ceiling >= -15.0, "ceiling {}", s.ceiling);
     }
 
     #[test]

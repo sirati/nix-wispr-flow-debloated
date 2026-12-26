@@ -124,6 +124,21 @@ impl Typist {
         }
         self.0.type_text(text)
     }
+
+    /// Types `text` into the focused field, optionally pressing Return
+    /// afterwards when `submit` is true.
+    pub fn type_transcript(&mut self, text: &str, submit: bool) -> Result<(), String> {
+        if !text.is_empty() {
+            self.0.type_text(text)?;
+            if submit {
+                std::thread::sleep(KEY_GAP);
+            }
+        }
+        if submit {
+            self.0.press_enter()?;
+        }
+        Ok(())
+    }
 }
 
 /// What a transcript is made of, for typing.

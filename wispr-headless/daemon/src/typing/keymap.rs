@@ -152,6 +152,11 @@ impl Keymap {
             .map_or(47 + EVDEV_OFFSET, |s| s.keycode)
     }
 
+    /// Plain Return in this layout (evdev KEY_ENTER by default).
+    pub fn enter(&self) -> u8 {
+        self.enter.unwrap_or(28 + EVDEV_OFFSET)
+    }
+
     /// The keys that type `text`. A new line is Shift+Enter, so a chat app
     /// adds a line instead of sending the message.
     pub fn plan(&self, text: &str) -> Vec<Step> {

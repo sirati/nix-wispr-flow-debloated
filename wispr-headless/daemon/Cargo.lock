@@ -98,7 +98,7 @@ dependencies = [
 [[package]]
 name = "dictation-api"
 version = "0.1.0"
-source = "git+https://github.com/sirati/dictation-api?rev=6532473264c9dc96b09b4b6370e2e767f72ea97b#6532473264c9dc96b09b4b6370e2e767f72ea97b"
+source = "git+https://github.com/sirati/dictation-api?rev=ace85344e7b5d2bc2e1754700f67a7e8e17d04ea#ace85344e7b5d2bc2e1754700f67a7e8e17d04ea"
 dependencies = [
  "dictation-protocol",
  "directories",
@@ -110,7 +110,7 @@ dependencies = [
 [[package]]
 name = "dictation-protocol"
 version = "0.1.0"
-source = "git+https://github.com/sirati/dictation-api?rev=6532473264c9dc96b09b4b6370e2e767f72ea97b#6532473264c9dc96b09b4b6370e2e767f72ea97b"
+source = "git+https://github.com/sirati/dictation-api?rev=ace85344e7b5d2bc2e1754700f67a7e8e17d04ea#ace85344e7b5d2bc2e1754700f67a7e8e17d04ea"
 dependencies = [
  "serde",
  "serde_json",

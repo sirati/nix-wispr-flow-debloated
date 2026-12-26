@@ -59,6 +59,12 @@ impl Typist {
             _ => paste(&source, text),
         }
     }
+
+    pub fn press_enter(&mut self) -> Result<(), String> {
+        let source = CGEventSource::new(CGEventSourceStateID::Private)
+            .ok_or("cannot create an event source")?;
+        press(&source, RETURN, CGEventFlags::empty())
+    }
 }
 
 fn post(event: &CGEvent) {

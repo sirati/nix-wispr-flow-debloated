@@ -83,6 +83,8 @@ pub enum Command {
     /// Ordinary insertion after the shim checked Wispr's editable input info.
     TypeTranscript {
         text: String,
+        #[serde(default)]
+        submit: bool,
     },
     /// Wispr's microphone ranking (`prefs.user.rankedAudioDevices`).
     Mics {
@@ -273,6 +275,8 @@ pub enum Event {
     /// Check ordinary insertion, only after the broker declined the session.
     InsertTranscript {
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        submit: bool,
     },
     /// Copy without typing or restoring the previous clipboard.
     CopyTranscript {
@@ -387,6 +391,34 @@ mod tests {
         assert_eq!(
             parse(r#"{"op":"dictateCancel"}"#).unwrap(),
             Command::DictateCancel
+        );
+        assert_eq!(
+            parse(r#"{"op":"typeTranscript","text":"hi"}"#).unwrap(),
+            Command::TypeTranscript {
+                text: "hi".into(),
+                submit: false,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"op":"typeTranscript","text":"hi","submit":true}"#).unwrap(),
+            Command::TypeTranscript {
+                text: "hi".into(),
+                submit: true,
+            }
+        );
+        assert_eq!(
+            encode(&Event::InsertTranscript {
+                text: "hi".into(),
+                submit: false,
+            }),
+            r#"{"op":"insertTranscript","text":"hi"}"#
+        );
+        assert_eq!(
+            encode(&Event::InsertTranscript {
+                text: "hi".into(),
+                submit: true,
+            }),
+            r#"{"op":"insertTranscript","text":"hi","submit":true}"#
         );
     }
 
