@@ -3,9 +3,10 @@
 //! blocking SDK calls stay off the microphone and UI threads, and audio levels
 //! are coalesced and throttled to <= 30 Hz.
 use dictation_api::{
-    ended_codes, status_states, DictationContext, Error as ApiClientError, Provider, ProviderEvent,
-    ProviderStatus, SessionPhase, Transcript, VisualizationFrame, FEATURE_CONTEXT,
-    FEATURE_END_INTENT, FEATURE_VISUALIZATION, MAX_DIAGNOSTIC_MESSAGE_BYTES,
+    ended_codes, status_states, DictationContext, Error as ApiClientError, LiveTranscript,
+    Provider, ProviderEvent, ProviderStatus, SessionPhase, Transcript, VisualizationFrame,
+    FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_LIVE_TRANSCRIPT, FEATURE_VISUALIZATION,
+    MAX_DIAGNOSTIC_MESSAGE_BYTES,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -30,12 +31,16 @@ const MIN_VISUALIZATION_INTERVAL: Duration = Duration::from_millis(34);
 /// Safety deadline for `Delivering` (> `OFFER_TIMEOUT` 5 s + `DELIVERY_TIMEOUT` 10 s).
 const DELIVERY_SAFETY_TIMEOUT: Duration = Duration::from_secs(18);
 
+/// Maximum DDP 0.1 `PositiveSafeInt` (`2^53 - 1`).
+const MAX_LIVE_REVISION: u64 = 9_007_199_254_740_991;
+
 const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(2);
 
 fn provider_features() -> Vec<String> {
     vec![
         FEATURE_VISUALIZATION.into(),
+        FEATURE_LIVE_TRANSCRIPT.into(),
         FEATURE_END_INTENT.into(),
         FEATURE_CONTEXT.into(),
     ]
@@ -124,6 +129,7 @@ pub struct IncomingStart {
     level: Arc<LevelSlot>,
     icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
     context: Arc<Mutex<Option<DictationContext>>>,
+    live_enabled: Arc<AtomicBool>,
     resolved: bool,
 }
 
@@ -166,6 +172,7 @@ impl IncomingStart {
             level: Arc::clone(&self.level),
             icon: Arc::clone(&self.icon),
             context: Arc::clone(&self.context),
+            live_enabled: Arc::clone(&self.live_enabled),
             finished: false,
         })
     }
@@ -195,12 +202,14 @@ impl Drop for IncomingStart {
     }
 }
 
-/// Lightweight handle for emitting `ProviderStatus` updates from background
-/// transcription threads without retaining ownership of the `Session`.
+/// Lightweight handle for emitting `ProviderStatus` and `LiveTranscript`
+/// updates from background transcription threads without retaining ownership
+/// of the `Session`.
 #[derive(Clone)]
 pub struct StatusHandle {
     local_id: u64,
     tx: mpsc::Sender<WorkerMsg>,
+    live_enabled: Arc<AtomicBool>,
 }
 
 impl StatusHandle {
@@ -219,6 +228,28 @@ impl StatusHandle {
             retry_after_ms: None,
             message: None,
         });
+    }
+
+    pub fn wants_live_transcript(&self) -> bool {
+        self.live_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn live_transcript(&self, stable: String, tentative: String) {
+        let _ = self.tx.send(WorkerMsg::LiveTranscript {
+            local_id: self.local_id,
+            stable,
+            tentative,
+        });
+    }
+}
+
+impl crate::asr::Live for StatusHandle {
+    fn wants_tentative(&self) -> bool {
+        self.wants_live_transcript()
+    }
+
+    fn update(&self, stable: String, tentative: String) {
+        self.live_transcript(stable, tentative);
     }
 }
 
@@ -272,11 +303,13 @@ impl BrokerClient {
         let level = Arc::new(LevelSlot::default());
         let icon = Arc::new(Mutex::new(None));
         let context = Arc::new(Mutex::new(None));
+        let live_enabled = Arc::new(AtomicBool::new(false));
         let _ = self.inner.tx.send(WorkerMsg::Begin {
             local_id: id,
             level: Arc::clone(&level),
             icon: Arc::clone(&icon),
             context: Arc::clone(&context),
+            live_enabled: Arc::clone(&live_enabled),
         });
         Session {
             id,
@@ -284,6 +317,7 @@ impl BrokerClient {
             level,
             icon,
             context,
+            live_enabled,
             finished: false,
         }
     }
@@ -325,6 +359,7 @@ pub struct Session {
     level: Arc<LevelSlot>,
     icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
     context: Arc<Mutex<Option<DictationContext>>>,
+    live_enabled: Arc<AtomicBool>,
     finished: bool,
 }
 
@@ -364,7 +399,22 @@ impl Session {
         StatusHandle {
             local_id: self.id,
             tx: self.inner.tx.clone(),
+            live_enabled: Arc::clone(&self.live_enabled),
         }
+    }
+
+    #[cfg(test)]
+    pub fn wants_live_transcript(&self) -> bool {
+        self.live_enabled.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn live_transcript(&self, stable: impl Into<String>, tentative: impl Into<String>) {
+        let _ = self.inner.tx.send(WorkerMsg::LiveTranscript {
+            local_id: self.id,
+            stable: stable.into(),
+            tentative: tentative.into(),
+        });
     }
 
     /// Cancel this session explicitly with an optional DDP `ended.code` and
@@ -434,6 +484,7 @@ enum WorkerMsg {
         level: Arc<LevelSlot>,
         icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
         context: Arc<Mutex<Option<DictationContext>>>,
+        live_enabled: Arc<AtomicBool>,
     },
     StartResult {
         local_id: u64,
@@ -442,6 +493,11 @@ enum WorkerMsg {
         reply: Option<mpsc::Sender<Result<(), String>>>,
     },
     LevelReady(u64),
+    LiveTranscript {
+        local_id: u64,
+        stable: String,
+        tentative: String,
+    },
     Status {
         local_id: u64,
         status: ProviderStatus,
@@ -499,6 +555,10 @@ struct ManagedSession {
     level: Arc<LevelSlot>,
     icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
     context: Arc<Mutex<Option<DictationContext>>>,
+    live_enabled: Arc<AtomicBool>,
+    live_revision: u64,
+    latest_live: Option<(String, String)>,
+    sent_live: Option<(String, String)>,
     last_activity: Instant,
     last_viz: Option<Instant>,
     pending_level: Option<f64>,
@@ -510,6 +570,17 @@ struct ManagedSession {
 impl ManagedSession {
     fn has_feature(&self, feature: &str) -> bool {
         self.active_features.iter().any(|f| f == feature)
+    }
+
+    fn sync_live_enabled(&self) {
+        let enabled = self.broker_id.is_some()
+            && self.routing == RoutingState::Captured
+            && self.has_feature(FEATURE_LIVE_TRANSCRIPT)
+            && matches!(
+                self.phase,
+                ManagedPhase::Starting | ManagedPhase::Capturing | ManagedPhase::Processing
+            );
+        self.live_enabled.store(enabled, Ordering::Release);
     }
 
     fn needs_heartbeat(&self) -> bool {
@@ -628,7 +699,9 @@ impl Worker {
             let was_starting = session.phase == ManagedPhase::Starting;
             session.phase = ManagedPhase::Done;
             session.pending_level = None;
+            session.latest_live = None;
             session.delivery_deadline = None;
+            session.sync_live_enabled();
             if was_starting {
                 to_remove.push(local_id);
                 continue;
@@ -696,6 +769,7 @@ impl Worker {
             let _ = provider.close();
         }
         for (_, mut session) in self.sessions.drain() {
+            session.live_enabled.store(false, Ordering::Release);
             if let Some(reply) = session.delivery_reply.take() {
                 let _ = reply.send(Err("dictation broker worker stopped".into()));
             }
@@ -894,6 +968,8 @@ impl Worker {
                 session.broker_id = None;
                 session.phase = ManagedPhase::Done;
                 session.pending_level = None;
+                session.latest_live = None;
+                session.sync_live_enabled();
                 if session.routing != RoutingState::Uncaptured
                     && session.failed_closed_error.is_none()
                 {
@@ -910,7 +986,8 @@ impl Worker {
                 level,
                 icon,
                 context,
-            } => self.on_begin(local_id, level, icon, context),
+                live_enabled,
+            } => self.on_begin(local_id, level, icon, context, live_enabled),
             WorkerMsg::StartResult {
                 local_id,
                 accepted,
@@ -931,6 +1008,11 @@ impl Worker {
                     }
                 }
             }
+            WorkerMsg::LiveTranscript {
+                local_id,
+                stable,
+                tentative,
+            } => self.on_live_transcript(local_id, stable, tentative),
             WorkerMsg::Status { local_id, status } => self.on_status(local_id, status),
             WorkerMsg::ResolveEnd {
                 local_id,
@@ -970,6 +1052,7 @@ impl Worker {
         level: Arc<LevelSlot>,
         icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
         context: Arc<Mutex<Option<DictationContext>>>,
+        live_enabled: Arc<AtomicBool>,
     ) {
         if self.provider.is_none() {
             self.try_connect();
@@ -993,6 +1076,10 @@ impl Worker {
                             level,
                             icon,
                             context,
+                            live_enabled,
+                            live_revision: 0,
+                            latest_live: None,
+                            sent_live: None,
                             last_activity: Instant::now(),
                             last_viz: None,
                             pending_level: None,
@@ -1028,6 +1115,10 @@ impl Worker {
                         level,
                         icon,
                         context,
+                        live_enabled,
+                        live_revision: 0,
+                        latest_live: None,
+                        sent_live: None,
                         last_activity: Instant::now(),
                         last_viz: None,
                         pending_level: None,
@@ -1049,6 +1140,10 @@ impl Worker {
                         level,
                         icon,
                         context,
+                        live_enabled,
+                        live_revision: 0,
+                        latest_live: None,
+                        sent_live: None,
                         last_activity: Instant::now(),
                         last_viz: None,
                         pending_level: None,
@@ -1074,6 +1169,10 @@ impl Worker {
                         level,
                         icon,
                         context,
+                        live_enabled,
+                        live_revision: 0,
+                        latest_live: None,
+                        sent_live: None,
                         last_activity: Instant::now(),
                         last_viz: None,
                         pending_level: None,
@@ -1120,13 +1219,16 @@ impl Worker {
                     if accepted {
                         session.phase = ManagedPhase::Capturing;
                         session.last_activity = Instant::now();
+                        session.sync_live_enabled();
                     } else {
+                        session.live_enabled.store(false, Ordering::Release);
                         self.by_broker_id.remove(&broker_id);
                         self.sessions.remove(&local_id);
                     }
                     Ok(())
                 }
                 Err(ApiClientError::Broker(err)) => {
+                    session.live_enabled.store(false, Ordering::Release);
                     self.by_broker_id.remove(&broker_id);
                     self.sessions.remove(&local_id);
                     Err(err.to_string())
@@ -1140,6 +1242,87 @@ impl Worker {
         })();
         if let Some(reply) = reply {
             let _ = reply.send(res);
+        }
+        if accepted {
+            self.flush_live_transcript(local_id);
+        }
+    }
+
+    fn on_live_transcript(&mut self, local_id: u64, stable: String, tentative: String) {
+        let should_flush = {
+            let Some(session) = self.sessions.get_mut(&local_id) else {
+                return;
+            };
+            if session.broker_id.is_none()
+                || session.routing == RoutingState::Uncaptured
+                || !matches!(session.phase, ManagedPhase::Capturing | ManagedPhase::Processing)
+            {
+                return;
+            }
+            session.latest_live = Some((stable, tentative));
+            session.routing == RoutingState::Captured
+                && session.has_feature(FEATURE_LIVE_TRANSCRIPT)
+        };
+        if should_flush {
+            self.flush_live_transcript(local_id);
+        }
+    }
+
+    fn flush_live_transcript(&mut self, local_id: u64) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        let to_send = {
+            let Some(session) = self.sessions.get_mut(&local_id) else {
+                return;
+            };
+            if session.routing != RoutingState::Captured
+                || !session.has_feature(FEATURE_LIVE_TRANSCRIPT)
+                || !matches!(session.phase, ManagedPhase::Capturing | ManagedPhase::Processing)
+            {
+                return;
+            }
+            let Some(broker_id) = session.broker_id.clone() else {
+                return;
+            };
+            let Some((stable, tentative)) = session.latest_live.clone() else {
+                return;
+            };
+            if session
+                .sent_live
+                .as_ref()
+                .is_some_and(|(s, t)| *s == stable && *t == tentative)
+            {
+                return;
+            }
+            if session.live_revision >= MAX_LIVE_REVISION {
+                return;
+            }
+            session.live_revision += 1;
+            Some((broker_id, session.live_revision, stable, tentative))
+        };
+
+        let Some((broker_id, revision, stable, tentative)) = to_send else {
+            return;
+        };
+        let transcript = LiveTranscript {
+            revision,
+            stable: stable.clone(),
+            tentative: tentative.clone(),
+        };
+        match provider.live_transcript(&broker_id, transcript) {
+            Ok(()) => {
+                if let Some(session) = self.sessions.get_mut(&local_id) {
+                    session.last_activity = Instant::now();
+                    session.sent_live = Some((stable, tentative));
+                }
+            }
+            Err(ApiClientError::Broker(err)) => {
+                self.handle_session_api_error(local_id, &broker_id, &err);
+            }
+            Err(err) => {
+                self.handle_disconnect(&err.to_string());
+            }
         }
     }
 
@@ -1171,12 +1354,15 @@ impl Worker {
                 session.broker_id = None;
                 session.phase = ManagedPhase::Done;
                 session.pending_level = None;
+                session.latest_live = None;
+                session.sync_live_enabled();
                 self.by_broker_id.remove(&broker_id);
                 Some((broker_id, true))
             } else {
                 if status.phase == SessionPhase::Processing {
                     session.phase = ManagedPhase::Processing;
                     session.pending_level = None;
+                    session.sync_live_enabled();
                 }
                 Some((broker_id, false))
             }
@@ -1240,6 +1426,7 @@ impl Worker {
                     if accepted {
                         session.phase = ManagedPhase::Processing;
                         session.pending_level = None;
+                        session.sync_live_enabled();
                     }
                     Ok(())
                 }
@@ -1266,12 +1453,14 @@ impl Worker {
         };
 
         if let Some(err) = session.failed_closed_error.take() {
+            session.live_enabled.store(false, Ordering::Release);
             self.sessions.remove(&local_id);
             let _ = reply.send(Err(err));
             return;
         }
 
         if session.routing == RoutingState::Uncaptured {
+            session.live_enabled.store(false, Ordering::Release);
             let broker_id = session.broker_id.take();
             let cancel_needed = matches!(
                 session.phase,
@@ -1291,21 +1480,26 @@ impl Worker {
         }
 
         let Some(provider) = self.provider.clone() else {
+            session.live_enabled.store(false, Ordering::Release);
             self.sessions.remove(&local_id);
             let _ = reply.send(Err("dictation broker disconnected".into()));
             return;
         };
         let Some(broker_id) = session.broker_id.clone() else {
+            session.live_enabled.store(false, Ordering::Release);
             self.sessions.remove(&local_id);
             let _ = reply.send(Err("dictation session already terminated".into()));
             return;
         };
 
+        session.live_enabled.store(false, Ordering::Release);
         match provider.complete(&broker_id, transcript) {
             Ok(()) => {
                 if let Some(session) = self.sessions.get_mut(&local_id) {
                     session.phase = ManagedPhase::Delivering;
                     session.pending_level = None;
+                    session.latest_live = None;
+                    session.sync_live_enabled();
                     session.delivery_reply = Some(reply);
                     session.delivery_deadline = Some(Instant::now() + DELIVERY_SAFETY_TIMEOUT);
                 }
@@ -1328,6 +1522,7 @@ impl Worker {
         let Some(session) = self.sessions.remove(&local_id) else {
             return;
         };
+        session.live_enabled.store(false, Ordering::Release);
         let Some(broker_id) = session.broker_id else {
             return;
         };
@@ -1391,6 +1586,9 @@ impl Worker {
                 let level = Arc::new(LevelSlot::default());
                 let icon = Arc::new(Mutex::new(decoded_icon));
                 let context_shared = Arc::new(Mutex::new(initial_context));
+                let live_enabled = Arc::new(AtomicBool::new(
+                    captured && active_features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT),
+                ));
                 self.by_broker_id.insert(broker_id.clone(), local_id);
                 self.sessions.insert(
                     local_id,
@@ -1406,6 +1604,10 @@ impl Worker {
                         level: Arc::clone(&level),
                         icon: Arc::clone(&icon),
                         context: Arc::clone(&context_shared),
+                        live_enabled: Arc::clone(&live_enabled),
+                        live_revision: 0,
+                        latest_live: None,
+                        sent_live: None,
                         last_activity: Instant::now(),
                         last_viz: None,
                         pending_level: None,
@@ -1421,6 +1623,7 @@ impl Worker {
                     level,
                     icon,
                     context: context_shared,
+                    live_enabled,
                     resolved: false,
                 }));
             }
@@ -1443,7 +1646,7 @@ impl Worker {
                 } else {
                     None
                 };
-                let cancel_uncaptured_processing = {
+                let (cancel_uncaptured_processing, should_flush_live) = {
                     let Some(session) = self.sessions.get_mut(&local_id) else {
                         return;
                     };
@@ -1457,20 +1660,24 @@ impl Worker {
                         };
                         *session.context.lock().unwrap() = new_ctx;
                         *session.icon.lock().unwrap() = decoded_icon.clone();
-                        false
+                        session.sync_live_enabled();
+                        (false, session.has_feature(FEATURE_LIVE_TRANSCRIPT))
                     } else {
                         session.routing = RoutingState::Uncaptured;
                         session.active_features.clear();
                         session.pending_level = None;
+                        session.latest_live = None;
                         *session.context.lock().unwrap() = None;
                         *session.icon.lock().unwrap() = None;
-                        if session.phase == ManagedPhase::Processing {
+                        let cancel = if session.phase == ManagedPhase::Processing {
                             session.broker_id = None;
                             session.phase = ManagedPhase::Done;
                             true
                         } else {
                             false
-                        }
+                        };
+                        session.sync_live_enabled();
+                        (cancel, false)
                     }
                 };
                 if cancel_uncaptured_processing {
@@ -1478,6 +1685,9 @@ impl Worker {
                     if let Some(provider) = self.provider.as_ref() {
                         let _ = provider.cancel(&broker_id, None, None);
                     }
+                }
+                if should_flush_live {
+                    self.flush_live_transcript(local_id);
                 }
                 (self.on_event)(BrokerEvent::Destination {
                     id: local_id,
@@ -1520,6 +1730,7 @@ impl Worker {
                     return;
                 };
                 if let Some(mut session) = self.sessions.remove(&local_id) {
+                    session.live_enabled.store(false, Ordering::Release);
                     let result = if applied {
                         Ok(true)
                     } else if session.routing == RoutingState::Captured {
@@ -1550,7 +1761,9 @@ impl Worker {
                     session.broker_id = None;
                     session.phase = ManagedPhase::Done;
                     session.pending_level = None;
+                    session.latest_live = None;
                     session.delivery_deadline = None;
+                    session.sync_live_enabled();
                     let err_msg = message
                         .clone()
                         .unwrap_or_else(|| format!("dictation session ended ({code})"));
@@ -1755,6 +1968,7 @@ mod tests {
                                     features: if captured {
                                         vec![
                                             FEATURE_VISUALIZATION.into(),
+                                            FEATURE_LIVE_TRANSCRIPT.into(),
                                             FEATURE_END_INTENT.into(),
                                             FEATURE_CONTEXT.into(),
                                         ]
@@ -2262,6 +2476,230 @@ mod tests {
         assert!(client.resolve_end(session.id, 2, true, None, None).is_ok());
 
         assert_eq!(session.complete("transferred", false), Ok(true));
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn live_transcript_negotiates_deduplicates_and_increments_revisions() {
+        let broker = MockBroker::new(Scenario::Accepted);
+        let (client, events) = broker.client();
+        let session = client.begin();
+        let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(session.wants_live_transcript());
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Hello { features, .. }
+                if features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT)
+        ));
+        assert!(matches!(broker.request(), ProviderRequest::Begin));
+
+        session.live_transcript("", "hello");
+        // Identical duplicate MUST be suppressed without burning a revision.
+        session.live_transcript("", "hello");
+        session.live_transcript("Hello ", "world");
+        session.processing_with(status_codes::TRANSCRIBING);
+        session.live_transcript("Hello world.", "");
+
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::LiveTranscript { session, transcript }
+                if session == "s-1"
+                    && transcript.revision == 1
+                    && transcript.stable.is_empty()
+                    && transcript.tentative == "hello"
+        ));
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::LiveTranscript { session, transcript }
+                if session == "s-1"
+                    && transcript.revision == 2
+                    && transcript.stable == "Hello "
+                    && transcript.tentative == "world"
+        ));
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Status { session, status }
+                if session == "s-1" && status.phase == SessionPhase::Processing
+        ));
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::LiveTranscript { session, transcript }
+                if session == "s-1"
+                    && transcript.revision == 3
+                    && transcript.stable == "Hello world."
+                    && transcript.tentative.is_empty()
+        ));
+
+        assert_eq!(session.complete("Hello world.", false), Ok(true));
+        assert!(matches!(broker.request(), ProviderRequest::Complete { .. }));
+        drop(client);
+    }
+
+    #[test]
+    fn live_transcript_suppressed_without_feature_or_uncaptured_and_flushed_on_claim() {
+        // 1. Declined (uncaptured) session MUST never send live_transcript.
+        let declined = MockBroker::new(Scenario::Declined);
+        let (client, events) = declined.client();
+        let session = client.begin();
+        let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!session.wants_live_transcript());
+        session.live_transcript("private", "");
+        assert_eq!(session.complete("private", false), Ok(false));
+        assert!(matches!(declined.request(), ProviderRequest::Hello { .. }));
+        assert!(matches!(declined.request(), ProviderRequest::Begin));
+        assert!(matches!(declined.request(), ProviderRequest::Cancel { .. }));
+        drop(client);
+
+        // 2. Consumer without live_transcript suppresses sends; claim transfer
+        //    to a Consumer with live_transcript flips wants_live_transcript and
+        //    flushes the buffered latest transcript immediately.
+        let home = tempfile::tempdir().unwrap();
+        let sock = home.path().join("provider.sock");
+        let endpoint = home.path().join("endpoint.json");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::fs::write(
+            &endpoint,
+            serde_json::to_vec(&Endpoint {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                transport: Transport::Unix,
+                consumer: None,
+                provider: Some(sock.to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (stage_tx, stage_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let features = match cmd.parse_provider_request().unwrap() {
+                ProviderRequest::Hello { features, .. } => features,
+                other => panic!("expected hello, got {other:?}"),
+            };
+            write_all(
+                &mut stream,
+                &encode_ok(
+                    cmd.id,
+                    &HelloReply {
+                        major: PROTOCOL_MAJOR,
+                        minor: PROTOCOL_MINOR,
+                        features,
+                    },
+                )
+                .unwrap(),
+            );
+
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Begin
+            ));
+            write_all(
+                &mut stream,
+                &encode_ok(
+                    cmd.id,
+                    &BeginReply {
+                        session: "s-claim".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            // First target does NOT support live_transcript.
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::TargetUpdated {
+                    session: "s-claim".into(),
+                    captured: true,
+                    target: Some(ApplicationInfo {
+                        id: "org.no.live".into(),
+                        name: "No Live".into(),
+                        icon_png: None,
+                    }),
+                    context: None,
+                    features: vec![FEATURE_VISUALIZATION.into()],
+                })
+                .unwrap(),
+            );
+
+            // Wait until the test buffers a live update while unnegotiated,
+            // then claim-transfer to a Consumer that DOES support live_transcript.
+            stage_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::TargetUpdated {
+                    session: "s-claim".into(),
+                    captured: true,
+                    target: Some(ApplicationInfo {
+                        id: "org.with.live".into(),
+                        name: "With Live".into(),
+                        icon_png: None,
+                    }),
+                    context: None,
+                    features: vec![FEATURE_LIVE_TRANSCRIPT.into()],
+                })
+                .unwrap(),
+            );
+
+            // The buffered live transcript MUST flush immediately as revision 1.
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::LiveTranscript { session, transcript }
+                    if session == "s-claim"
+                        && transcript.revision == 1
+                        && transcript.stable == "buffered text"
+                        && transcript.tentative.is_empty()
+            ));
+            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Complete { .. }
+            ));
+            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::Finished {
+                    session: "s-claim".into(),
+                    applied: true,
+                    message: None,
+                })
+                .unwrap(),
+            );
+        });
+
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let client = BrokerClient::start_with(
+            Some(endpoint),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        );
+        let session = client.begin();
+        let _ = ev_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!session.wants_live_transcript());
+        session.live_transcript("buffered text", "");
+        // Give the worker a moment to process the buffered update before claim.
+        std::thread::sleep(Duration::from_millis(40));
+        stage_tx.send(()).unwrap();
+        let _ = ev_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(session.wants_live_transcript());
+        assert_eq!(session.complete("buffered text", false), Ok(true));
         drop(client);
         server.join().unwrap();
     }

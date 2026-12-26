@@ -630,8 +630,8 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
     use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
     use dictation_api::{
         ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest,
-        SessionPhase, Transport, FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_VISUALIZATION,
-        PROTOCOL_MAJOR, PROTOCOL_MINOR,
+        SessionPhase, Transport, FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_LIVE_TRANSCRIPT,
+        FEATURE_VISUALIZATION, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     };
     use std::os::unix::net::UnixListener;
 
@@ -676,6 +676,7 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
             } => {
                 assert_eq!(name, "Wispr Flow");
                 assert!(features.iter().any(|f| f == FEATURE_VISUALIZATION));
+                assert!(features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT));
                 assert!(features.iter().any(|f| f == FEATURE_END_INTENT));
                 assert!(features.iter().any(|f| f == FEATURE_CONTEXT));
                 features
@@ -762,6 +763,7 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
         );
         let mut resolved_end = false;
         let mut saw_processing_status = false;
+        let mut saw_live_transcript = false;
         loop {
             let frame = read_frame(&mut reader).unwrap().unwrap();
             let cmd = parse_raw_command(&frame).unwrap();
@@ -782,12 +784,22 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                 {
                     saw_processing_status = true;
                 }
+                ProviderRequest::LiveTranscript {
+                    session,
+                    transcript,
+                } if session == "s-consumer-start" => {
+                    assert!(transcript.revision >= 1);
+                    if transcript.stable == "local words" && transcript.tentative.is_empty() {
+                        saw_live_transcript = true;
+                    }
+                }
                 ProviderRequest::Complete {
                     session,
                     transcript,
                 } if session == "s-consumer-start" => {
                     assert!(resolved_end, "resolve_end must precede complete");
                     assert!(saw_processing_status, "processing status expected");
+                    assert!(saw_live_transcript, "live_transcript expected before complete");
                     assert_eq!(transcript.text, "local words");
                     assert!(!transcript.submit);
                     send(
@@ -1011,6 +1023,186 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
         broker_done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         "all-done"
     );
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ddp01_local_dictation_streams_live_transcripts_while_capturing() {
+    use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
+    use dictation_api::{
+        ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest,
+        Transport, FEATURE_LIVE_TRANSCRIPT, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    };
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let sock = home.path().join("provider.sock");
+    let endpoint = home.path().join("endpoint.json");
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::fs::write(
+        &endpoint,
+        serde_json::to_vec(&Endpoint {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+            transport: Transport::Unix,
+            consumer: None,
+            provider: Some(sock.to_string_lossy().into_owned()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (preview_tx, preview_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
+            s.write_all(bytes).unwrap();
+            s.flush().unwrap();
+        };
+
+        // 1. Handshake.
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        let features = match cmd.parse_provider_request().unwrap() {
+            ProviderRequest::Hello { features, .. } => {
+                assert!(features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT));
+                features
+            }
+            other => panic!("expected hello, got {other:?}"),
+        };
+        send(
+            &mut stream,
+            &encode_ok(
+                cmd.id,
+                &HelloReply {
+                    major: PROTOCOL_MAJOR,
+                    minor: PROTOCOL_MINOR,
+                    features: features.clone(),
+                },
+            )
+            .unwrap(),
+        );
+
+        // 2. Provider begin -> Broker accepts with live_transcript.
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        assert!(matches!(
+            cmd.parse_provider_request().unwrap(),
+            ProviderRequest::Begin
+        ));
+        send(
+            &mut stream,
+            &encode_ok(
+                cmd.id,
+                &BeginReply {
+                    session: "s-live".into(),
+                },
+            )
+            .unwrap(),
+        );
+        send(
+            &mut stream,
+            &encode_event(&ProviderEvent::TargetUpdated {
+                session: "s-live".into(),
+                captured: true,
+                target: Some(ApplicationInfo {
+                    id: "org.test.live".into(),
+                    name: "Live".into(),
+                    icon_png: None,
+                }),
+                context: None,
+                features: vec![FEATURE_LIVE_TRANSCRIPT.into()],
+            })
+            .unwrap(),
+        );
+
+        // 3. Expect a tentative live_transcript while still Capturing.
+        let mut last_rev = 0u64;
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            if let ProviderRequest::LiveTranscript {
+                session,
+                transcript,
+            } = req
+            {
+                assert_eq!(session, "s-live");
+                assert!(transcript.revision > last_rev);
+                last_rev = transcript.revision;
+                assert!(transcript.stable.is_empty());
+                assert_eq!(transcript.tentative, "local words");
+                preview_tx.send(()).unwrap();
+                break;
+            }
+        }
+
+        // 4. After dictateEnd, expect promotion to stable and then Complete.
+        let mut saw_stable = false;
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            match req {
+                ProviderRequest::LiveTranscript {
+                    session,
+                    transcript,
+                } if session == "s-live" => {
+                    assert!(transcript.revision > last_rev);
+                    last_rev = transcript.revision;
+                    if transcript.stable == "local words" && transcript.tentative.is_empty() {
+                        saw_stable = true;
+                    }
+                }
+                ProviderRequest::Complete {
+                    session,
+                    transcript,
+                } if session == "s-live" => {
+                    assert!(saw_stable, "expected stable live_transcript before complete");
+                    assert_eq!(transcript.text, "local words");
+                    send(
+                        &mut stream,
+                        &encode_event(&ProviderEvent::Finished {
+                            session,
+                            applied: true,
+                            message: None,
+                        })
+                        .unwrap(),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Stream 1.5 s of speech then keep the capture pipe open until dictateEnd.
+    let (_tone, tone_path, _) = tone_file(24_000);
+    let capture_script = home.path().join("capture-live.sh");
+    std::fs::write(&capture_script, format!("#!/bin/sh\ncat '{tone_path}'\nexec sleep 30\n")).unwrap();
+    std::fs::set_permissions(&capture_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (_model, config, _) = working_asr_config();
+    let mut daemon = Daemon::start_with_env(
+        capture_script.to_str().unwrap(),
+        &["--asr-config", &config],
+        &[("DICTATION_API_HOME", home.path().to_str().unwrap())],
+    );
+
+    daemon.send(r#"{"op":"dictate","backend":"local"}"#);
+    preview_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("tentative live_transcript while capturing");
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    assert_eq!(daemon.next_op("transcript")["text"], "local words");
     server.join().unwrap();
 }
 
@@ -1444,6 +1636,85 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
         ConsumerEvent::Ended { session, code, .. }
             if session == empty_after_idle && code == "no_speech"
     ));
+
+    // Real-broker end-to-end live_transcript: local ASR streams tentative preview
+    // during Capturing, promotes to stable during Processing, then delivers final Transcript.
+    drop(lifecycle);
+    let (_live_tone, live_tone_path, _) = tone_file(24_000);
+    let live_capture = home.path().join("real-broker-live-capture.sh");
+    std::fs::write(
+        &live_capture,
+        format!("#!/bin/sh\ncat '{live_tone_path}'\nexec sleep 30\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&live_capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (_live_model, live_config, _) = working_asr_config();
+    let mut live_daemon = Daemon::start_with_env(
+        live_capture.to_str().unwrap(),
+        &["--asr-config", &live_config],
+        &[("DICTATION_API_HOME", home.path().to_str().unwrap())],
+    );
+    focus(std::process::id(), "a");
+    live_daemon.send(r#"{"op":"dictate","backend":"local"}"#);
+    let live_sid = offer_a(&a);
+    let snap = a.accept(&live_sid, None).unwrap();
+    assert!(
+        snap.features
+            .iter()
+            .any(|f| f == dictation_api::FEATURE_LIVE_TRANSCRIPT),
+        "live_transcript must be active in real broker snapshot: {:?}",
+        snap.features
+    );
+    let first_rev = loop {
+        match next_non_status(&a) {
+            ConsumerEvent::Visualization { .. } => continue,
+            ConsumerEvent::LiveTranscript {
+                session,
+                transcript,
+            } => {
+                assert_eq!(session, live_sid);
+                assert!(transcript.revision >= 1);
+                assert!(transcript.stable.is_empty());
+                assert_eq!(transcript.tentative, "local words");
+                break transcript.revision;
+            }
+            other => panic!("expected tentative LiveTranscript, got {other:?}"),
+        }
+    };
+    live_daemon.send(r#"{"op":"dictateEnd"}"#);
+    let mut saw_stable = false;
+    loop {
+        match next_non_status(&a) {
+            ConsumerEvent::Visualization { .. } => continue,
+            ConsumerEvent::LiveTranscript {
+                session,
+                transcript,
+            } => {
+                assert_eq!(session, live_sid);
+                assert!(transcript.revision > first_rev);
+                if transcript.stable == "local words" && transcript.tentative.is_empty() {
+                    saw_stable = true;
+                }
+            }
+            ConsumerEvent::Transcript {
+                session,
+                transcript,
+            } => {
+                assert_eq!(session, live_sid);
+                assert!(saw_stable, "expected stable LiveTranscript before final Transcript");
+                assert_eq!(transcript.text, "local words");
+                assert!(!transcript.submit);
+                break;
+            }
+            other => panic!("expected stable LiveTranscript or Transcript, got {other:?}"),
+        }
+    }
+    a.ack(&live_sid, true, None).unwrap();
+    assert_eq!(live_daemon.next_op("transcript")["text"], "local words");
 }
 
 impl Drop for Daemon {

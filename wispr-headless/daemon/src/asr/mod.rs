@@ -34,6 +34,7 @@ mod prompt;
 mod segment;
 mod server;
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -153,6 +154,38 @@ type Log = Arc<dyn Fn(String) + Send + Sync>;
 
 /// How often a dictation waiting for audio checks that the server is up.
 const CHECK_EVERY: Duration = Duration::from_millis(250);
+/// Shortest unfinished speech before running a speculative live preview.
+const LIVE_MIN_SAMPLES: usize = RATE;
+/// New audio required between successive speculative previews of one piece.
+const LIVE_STEP_SAMPLES: usize = RATE * 4 / 5;
+/// Trailing window checked for active speech so a pause triggers one settle preview.
+const LIVE_TAIL_WINDOW: usize = RATE * 3 / 10;
+/// Cap the adaptive cooldown between speculative previews on slower hardware.
+const LIVE_MAX_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Receives provisional live transcript snapshots while a dictation runs.
+pub trait Live: Send + Sync + 'static {
+    /// Whether speculative previews of the unfinished piece are wanted.
+    fn wants_tentative(&self) -> bool;
+    /// Full snapshot replacement (`stable` + `tentative`, no implicit space).
+    fn update(&self, stable: String, tentative: String);
+}
+
+/// Formats committed pieces and an optional trailing tentative hypothesis so
+/// `stable + tentative` concatenates with no implicit whitespace added.
+fn format_live(texts: &[String], tentative: &str) -> (String, String) {
+    let tentative = tentative.trim();
+    if texts.is_empty() {
+        return (String::new(), tentative.to_string());
+    }
+    let mut stable = texts.join(" ");
+    if tentative.is_empty() {
+        (stable, String::new())
+    } else {
+        stable.push(' ');
+        (stable, tentative.to_string())
+    }
+}
 
 /// Transcribes the pieces of a dictation: llama-server, or a stand-in in
 /// tests.
@@ -469,6 +502,11 @@ impl Asr {
 
     /// A dictation starts: the model starts loading now.
     pub fn start(&self) -> Dictation {
+        self.start_with_live(None)
+    }
+
+    /// A dictation starts with an optional live transcript receiver.
+    pub fn start_with_live(&self, live: Option<Arc<dyn Live>>) -> Dictation {
         let (settings, slot, log) = (self.settings.clone(), self.slot.clone(), self.log.clone());
         let cleanup = self.settings.cleanup.is_some().then(|| {
             let (settings, slot, log) = (
@@ -483,6 +521,7 @@ impl Asr {
             self.settings.limits(),
             self.log.clone(),
             cleanup,
+            live,
         )
     }
 }
@@ -503,6 +542,7 @@ struct State {
     cancelled: bool,
     loaded: bool,
     on_loaded: Option<Box<dyn FnOnce() + Send>>,
+    live: Option<Arc<dyn Live>>,
 }
 
 struct Shared {
@@ -539,11 +579,13 @@ impl Dictation {
         limits: Limits,
         log: Log,
         cleanup: Option<BeginCleanup>,
+        live: Option<Arc<dyn Live>>,
     ) -> Dictation {
         let shared = Arc::new(Shared {
             limits,
             state: Mutex::new(State {
                 segmenter: Segmenter::new(limits),
+                live,
                 ..State::default()
             }),
             wake: Condvar::new(),
@@ -635,6 +677,12 @@ impl Dictation {
         self.shared.state().loaded
     }
 
+    /// Replace or clear the live transcript receiver (used across cancel/undo).
+    pub fn set_live(&self, live: Option<Arc<dyn Live>>) {
+        self.shared.state().live = live;
+        self.shared.wake.notify_all();
+    }
+
     /// Run `f` immediately if the model is already loaded, or once loading finishes.
     pub fn on_loaded(&self, f: impl FnOnce() + Send + 'static) {
         let mut state = self.shared.state();
@@ -658,6 +706,18 @@ impl Drop for Dictation {
             self.shared.wake.notify_all();
         }
     }
+}
+
+enum WorkItem {
+    Committed {
+        job: Range<usize>,
+        pcm: Option<Vec<i16>>,
+    },
+    Preview {
+        range: Range<usize>,
+        pcm: Vec<i16>,
+        tail_speech: bool,
+    },
 }
 
 /// Loads the engine, then transcribes each piece as it is complete. Returns
@@ -696,11 +756,17 @@ fn work<E: Engine>(
     let primed = priming.elapsed();
     let mut done = 0;
     let mut texts: Vec<String> = Vec::new();
-    let mut requests = 0;
+    let mut requests = 0usize;
+    let mut previews = 0usize;
     let mut busy = Duration::ZERO;
     let mut checked = Instant::now();
+    let mut last_preview_end = 0usize;
+    let mut last_preview_tail_speech = false;
+    let mut last_preview_cache: Option<(Range<usize>, String)> = None;
+    let mut had_tentative = false;
+    let mut next_preview_at = Instant::now();
     loop {
-        let (job, pcm) = {
+        let item = {
             let mut state = shared.state();
             loop {
                 if state.cancelled {
@@ -713,11 +779,16 @@ fn work<E: Engine>(
                         .segmenter
                         .has_speech(job.clone())
                         .then(|| state.audio[job.clone()].to_vec());
-                    break (job, pcm);
+                    break WorkItem::Committed { job, pcm };
                 }
                 if let Some(ended) = state.ended {
+                    let preview_note = if previews > 0 {
+                        format!(", {previews} live previews")
+                    } else {
+                        String::new()
+                    };
                     log(format!(
-                        "local transcription: {:.1} s of audio in {requests} requests \
+                        "local transcription: {:.1} s of audio in {requests} requests{preview_note} \
                          taking {:.1} s; model ready after {:.1} s, warm-up {:.2} s, text {:.2} s after the end",
                         state.audio.len() as f64 / RATE as f64,
                         busy.as_secs_f64(),
@@ -727,10 +798,38 @@ fn work<E: Engine>(
                     ));
                     return (Ok(texts.join(" ")), Some(engine));
                 }
+                let mut preview_wait = None;
+                if state.live.as_ref().is_some_and(|l| l.wants_tentative()) {
+                    let tail_end = state.audio.len().min(done + shared.limits.max_samples());
+                    let tail_len = tail_end.saturating_sub(done);
+                    let audio_ready = if last_preview_end <= done {
+                        tail_len >= LIVE_MIN_SAMPLES && state.segmenter.has_speech(done..tail_end)
+                    } else {
+                        let advanced = tail_end.saturating_sub(last_preview_end);
+                        advanced >= LIVE_STEP_SAMPLES
+                            && (state.segmenter.has_speech(last_preview_end..tail_end)
+                                || (last_preview_tail_speech && advanced >= LIVE_TAIL_WINDOW))
+                    };
+                    if audio_ready {
+                        let cool = next_preview_at.saturating_duration_since(Instant::now());
+                        if cool.is_zero() {
+                            let tail_speech = state
+                                .segmenter
+                                .has_speech(tail_end.saturating_sub(LIVE_TAIL_WINDOW)..tail_end);
+                            let pcm = state.audio[done..tail_end].to_vec();
+                            break WorkItem::Preview {
+                                range: done..tail_end,
+                                pcm,
+                                tail_speech,
+                            };
+                        }
+                        preview_wait = Some(cool);
+                    }
+                }
                 // Every so often, while audio keeps coming or not: is the
                 // engine still there?
-                let wait = CHECK_EVERY.saturating_sub(checked.elapsed());
-                if wait.is_zero() {
+                let check_wait = CHECK_EVERY.saturating_sub(checked.elapsed());
+                if check_wait.is_zero() {
                     drop(state);
                     if let Err(e) = engine.check() {
                         return (Err(e), None);
@@ -739,6 +838,10 @@ fn work<E: Engine>(
                     state = shared.state();
                     continue;
                 }
+                let wait = match preview_wait {
+                    Some(cool) => check_wait.min(cool),
+                    None => check_wait,
+                };
                 state = shared
                     .wake
                     .wait_timeout(state, wait)
@@ -746,19 +849,83 @@ fn work<E: Engine>(
                     .0;
             }
         };
-        // Silence is not sent: the model would make words of it.
-        if let Some(pcm) = pcm {
-            requests += 1;
-            let asked = Instant::now();
-            let text = engine.transcribe(&pcm);
-            busy += asked.elapsed();
-            match text {
-                Ok(text) if !text.is_empty() => texts.push(text),
-                Ok(_) => {}
-                Err(e) => return (Err(e), None),
+        match item {
+            WorkItem::Committed { job, pcm } => {
+                let cached = last_preview_cache.take().filter(|(r, _)| *r == job);
+                last_preview_end = job.end;
+                last_preview_tail_speech = false;
+                next_preview_at = Instant::now();
+                let piece = if let Some((_, cached_text)) = cached {
+                    (!cached_text.is_empty()).then_some(cached_text)
+                } else if let Some(pcm) = pcm {
+                    // Silence is not sent: the model would make words of it.
+                    requests += 1;
+                    let asked = Instant::now();
+                    let text = engine.transcribe(&pcm);
+                    busy += asked.elapsed();
+                    match text {
+                        Ok(text) if !text.is_empty() => Some(text),
+                        Ok(_) => None,
+                        Err(e) => return (Err(e), None),
+                    }
+                } else {
+                    None
+                };
+                let mut changed = had_tentative;
+                if let Some(text) = piece {
+                    texts.push(text);
+                    changed = true;
+                }
+                had_tentative = false;
+                done = job.end;
+                if changed {
+                    let live = {
+                        let state = shared.state();
+                        (!state.cancelled).then(|| state.live.clone()).flatten()
+                    };
+                    if let Some(live) = live {
+                        let (stable, tentative) = format_live(&texts, "");
+                        live.update(stable, tentative);
+                    }
+                }
+            }
+            WorkItem::Preview {
+                range,
+                pcm,
+                tail_speech,
+            } => {
+                previews += 1;
+                let asked = Instant::now();
+                let text = match engine.transcribe(&pcm) {
+                    Ok(t) => t,
+                    Err(e) => return (Err(e), None),
+                };
+                let elapsed = asked.elapsed();
+                busy += elapsed;
+                last_preview_end = range.end;
+                last_preview_tail_speech = tail_speech;
+                next_preview_at = Instant::now() + elapsed.min(LIVE_MAX_COOLDOWN);
+                let trimmed = text.trim().to_string();
+                last_preview_cache = Some((range.clone(), trimmed.clone()));
+                if !trimmed.is_empty() || had_tentative {
+                    let live = {
+                        let state = shared.state();
+                        let promotes_immediately = state.ended.is_some()
+                            && next_job(state.segmenter.cuts(), done, shared.limits.merge_samples())
+                                .as_ref()
+                                == Some(&range);
+                        (!state.cancelled && !promotes_immediately)
+                            .then(|| state.live.clone())
+                            .flatten()
+                    };
+                    if let Some(live) = live {
+                        let (stable, tentative) = format_live(&texts, &trimmed);
+                        had_tentative = !tentative.is_empty();
+                        live.update(stable, tentative);
+                    }
+                }
             }
         }
-        done = job.end;
     }
 }
 
@@ -824,6 +991,14 @@ mod tests {
 
     /// A dictation with the stand-in, which loads once `loaded` says so.
     fn dictation(loaded: Receiver<()>, fail: bool) -> (Dictation, Arc<Mutex<Calls>>) {
+        dictation_with_live(loaded, fail, None)
+    }
+
+    fn dictation_with_live(
+        loaded: Receiver<()>,
+        fail: bool,
+        live: Option<Arc<dyn Live>>,
+    ) -> (Dictation, Arc<Mutex<Calls>>) {
         let calls = Arc::new(Mutex::new(Calls::default()));
         let engine = Fake {
             calls: calls.clone(),
@@ -842,8 +1017,37 @@ mod tests {
             Limits::default(),
             Arc::new(|_| {}),
             None,
+            live,
         );
         (d, calls)
+    }
+
+    struct LiveRecorder {
+        tentative: AtomicBool,
+        updates: Mutex<Vec<(String, String)>>,
+    }
+
+    impl LiveRecorder {
+        fn new(tentative: bool) -> Arc<Self> {
+            Arc::new(Self {
+                tentative: AtomicBool::new(tentative),
+                updates: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn snapshot(&self) -> Vec<(String, String)> {
+            self.updates.lock().unwrap().clone()
+        }
+    }
+
+    impl Live for LiveRecorder {
+        fn wants_tentative(&self) -> bool {
+            self.tentative.load(Ordering::Relaxed)
+        }
+
+        fn update(&self, stable: String, tentative: String) {
+            self.updates.lock().unwrap().push((stable, tentative));
+        }
     }
 
     fn loaded_at_once() -> Receiver<()> {
@@ -954,8 +1158,156 @@ mod tests {
             Limits::default(),
             Arc::new(|_| {}),
             None,
+            None,
         );
         assert_eq!(d.finish().unwrap_err(), "no such model");
+    }
+
+    #[test]
+    fn live_committed_segments_emit_stable_without_extra_requests_when_tentative_disabled() {
+        let live = LiveRecorder::new(false);
+        let (mut d, calls) = dictation_with_live(loaded_at_once(), false, Some(live.clone()));
+        wait_for("the prompt", || calls.lock().unwrap().primes == 1);
+
+        let a = audio(&[Speech(5_000), Quiet(700)]);
+        d.feed(&bytes(&a));
+        wait_for("first stable update", || live.snapshot().len() == 1);
+        d.feed(&bytes(&audio(&[Speech(1_500)])));
+        // Tentative is disabled, so no speculative call runs before finish.
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(calls.lock().unwrap().pieces.len(), 1);
+        assert_eq!(live.snapshot().len(), 1);
+
+        let text = d.finish().unwrap();
+        let updates = live.snapshot();
+        assert_eq!(calls.lock().unwrap().pieces.len(), 2);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].1, "");
+        assert_eq!(updates[1], (text, String::new()));
+    }
+
+    #[test]
+    fn live_tentative_previews_update_while_speaking_settle_on_pause_and_promote_to_stable() {
+        let live = LiveRecorder::new(true);
+        let (mut d, calls) = dictation_with_live(loaded_at_once(), false, Some(live.clone()));
+        wait_for("the prompt", || calls.lock().unwrap().primes == 1);
+
+        // 1.2 s of speech triggers first tentative preview before any cut.
+        d.feed(&bytes(&audio(&[Speech(1_200)])));
+        wait_for("first tentative preview", || live.snapshot().len() == 1);
+        assert_eq!(live.snapshot()[0], (String::new(), "[1200ms]".into()));
+
+        // Another 1.0 s of speech updates tentative preview.
+        d.feed(&bytes(&audio(&[Speech(1_000)])));
+        wait_for("second tentative preview", || live.snapshot().len() == 2);
+        assert_eq!(live.snapshot()[1], (String::new(), "[2200ms]".into()));
+
+        // A 2.0 s silent pause runs at most one settle preview, then stays quiet.
+        d.feed(&bytes(&audio(&[Quiet(1_000)])));
+        wait_for("settle preview", || live.snapshot().len() == 3);
+        let after_settle = calls.lock().unwrap().pieces.len();
+        d.feed(&bytes(&audio(&[Quiet(1_000)])));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            calls.lock().unwrap().pieces.len(),
+            after_settle,
+            "continued silence must not trigger redundant previews"
+        );
+
+        // Finish piece 1 past target (5 s) with speech + pause -> promotes to stable.
+        d.feed(&bytes(&audio(&[Speech(1_500), Quiet(700)])));
+        wait_for("piece 1 stable promotion", || {
+            live.snapshot()
+                .last()
+                .is_some_and(|(s, t)| !s.is_empty() && t.is_empty())
+        });
+        let piece1_stable = live.snapshot().last().unwrap().0.clone();
+
+        // Speaking in piece 2 puts a trailing space in stable so stable + tentative concatenates cleanly.
+        d.feed(&bytes(&audio(&[Speech(1_200)])));
+        wait_for("piece 2 tentative preview", || {
+            live.snapshot()
+                .last()
+                .is_some_and(|(s, t)| s == &format!("{piece1_stable} ") && !t.is_empty())
+        });
+
+        let text = d.finish().unwrap();
+        let last = live.snapshot().pop().unwrap();
+        assert_eq!(last, (text, String::new()));
+    }
+
+    #[test]
+    fn live_reuses_exact_tentative_preview_when_dictation_ends_at_same_sample() {
+        let live = LiveRecorder::new(true);
+        let (mut d, calls) = dictation_with_live(loaded_at_once(), false, Some(live.clone()));
+        wait_for("the prompt", || calls.lock().unwrap().primes == 1);
+
+        d.feed(&bytes(&audio(&[Speech(1_500)])));
+        wait_for("tentative preview", || live.snapshot().len() == 1);
+        assert_eq!(live.snapshot()[0], (String::new(), "[1500ms]".into()));
+
+        let text = d.finish().unwrap();
+        assert_eq!(text, "[1500ms]");
+        assert_eq!(
+            calls.lock().unwrap().pieces,
+            vec![24_000],
+            "exact final tail must reuse the cached preview without re-running the model"
+        );
+        let updates = live.snapshot();
+        assert_eq!(updates.last().unwrap(), &("[1500ms]".into(), String::new()));
+    }
+
+    #[test]
+    fn live_silence_does_not_trigger_tentative_previews() {
+        let live = LiveRecorder::new(true);
+        let (mut d, calls) = dictation_with_live(loaded_at_once(), false, Some(live.clone()));
+        wait_for("the prompt", || calls.lock().unwrap().primes == 1);
+
+        d.feed(&bytes(&audio(&[Quiet(3_000)])));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(calls.lock().unwrap().pieces.is_empty());
+        assert!(live.snapshot().is_empty());
+        assert_eq!(d.finish().unwrap(), "");
+    }
+
+    #[test]
+    fn live_clears_stale_tentative_when_committed_piece_is_empty() {
+        struct FlakyEngine {
+            step: usize,
+        }
+        impl Engine for FlakyEngine {
+            fn prime(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn transcribe(&mut self, _pcm: &[i16]) -> Result<String, String> {
+                self.step += 1;
+                if self.step == 1 {
+                    Ok("uh".into())
+                } else {
+                    Ok(String::new())
+                }
+            }
+            fn check(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let live = LiveRecorder::new(true);
+        let mut d = Dictation::spawn(
+            |_: &dyn Fn() -> bool| Ok(FlakyEngine { step: 0 }),
+            Limits::default(),
+            Arc::new(|_| {}),
+            None,
+            Some(live.clone()),
+        );
+        d.feed(&bytes(&audio(&[Speech(1_200)])));
+        wait_for("tentative uh", || live.snapshot().len() == 1);
+        assert_eq!(live.snapshot()[0], (String::new(), "uh".into()));
+        d.feed(&bytes(&audio(&[Speech(300)])));
+        assert_eq!(d.finish().unwrap(), "");
+        assert_eq!(
+            live.snapshot().last().unwrap(),
+            &(String::new(), String::new())
+        );
     }
 
     #[test]

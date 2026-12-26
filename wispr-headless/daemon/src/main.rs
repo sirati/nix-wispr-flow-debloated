@@ -1651,7 +1651,11 @@ fn serve(
                         && !job.claimed
                     {
                         job.local_running = true;
-                        let mut dictation = asr.start();
+                        let live = job
+                            .destination
+                            .as_ref()
+                            .map(|d| Arc::new(d.status_handle()) as Arc<dyn asr::Live>);
+                        let mut dictation = asr.start_with_live(live);
                         dictation.feed(&job.audio);
                         if let Some(destination) = job.destination.as_ref() {
                             if dictation.is_loaded() {
@@ -2127,9 +2131,10 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
                     let icon = destination.icon();
                     *e.shown_destination = Some(destination.id);
                     let _ = e.pill_tx.send(PillCommand::Destination(icon));
+                    let dictation = asr.start_with_live(Some(Arc::new(destination.status_handle())));
                     *e.local = Some(Local {
                         recording: r,
-                        dictation: asr.start(),
+                        dictation,
                         level: bar::LevelScale::new(),
                         destination,
                     });
@@ -2168,6 +2173,7 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
         Action::CancelLocal => {
             if let Some(l) = e.local.take() {
                 let (dictation, destination) = stop_local(l);
+                dictation.set_live(None);
                 // Cancel is terminal for the accepting application. Keep
                 // audio for Undo without keeping that broker session open.
                 drop(destination);
@@ -2197,6 +2203,7 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
         Action::UndoLocal => match e.local_notice.as_mut().and_then(|n| n.dictation.take()) {
             Some(dictation) => {
                 let destination = e.broker.begin();
+                dictation.set_live(Some(Arc::new(destination.status_handle())));
                 e.local_processing.insert(destination.id, None);
                 *e.shown_destination = Some(destination.id);
                 let _ = e.pill_tx.send(PillCommand::Destination(None));
