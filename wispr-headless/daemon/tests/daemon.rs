@@ -109,7 +109,7 @@ fn cloud_capture_queues_while_processing_or_retrying_then_replays_every_sample()
     daemon.send(r#"{"op":"dictateEnd"}"#);
     assert_eq!(daemon.next_op("wisprKey"), wispr_key("ptt", false));
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     daemon.send(r#"{"op":"status","value":"processing"}"#);
     daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
     daemon.quiet(100);
@@ -252,7 +252,7 @@ fn local_alternative_inserts_once_and_suppresses_the_later_cloud_result() {
     daemon.send(r#"{"op":"dictateEnd"}"#);
     daemon.next_op("wisprKey");
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     daemon.send(&format!(r#"{{"op":"localAlternative","id":{id}}}"#));
     assert_eq!(daemon.next_op("insertTranscript")["text"], "local words");
     assert_eq!(daemon.next_op("transcript")["text"], "local words");
@@ -310,7 +310,7 @@ fn a_queued_job_delivered_locally_is_never_sent_to_wispr() {
     daemon.send(r#"{"op":"dictateEnd"}"#);
     assert_eq!(daemon.next_op("wisprKey"), wispr_key("ptt", false));
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     // The second waits behind the first while Wispr processes it, and the
     // local model takes it meanwhile.
     daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
@@ -367,7 +367,7 @@ fn empty_cloud_result_preserves_an_in_flight_local_attempt() {
     daemon.send(r#"{"op":"dictateEnd"}"#);
     daemon.next_op("wisprKey");
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     daemon.send(&format!(r#"{{"op":"localAlternative","id":{id}}}"#));
     daemon.send(r#"{"op":"cloudEmpty","uuid":"cloud-empty-local-pending"}"#);
     assert_eq!(daemon.next_op("cloudEmpty")["id"], id);
@@ -397,7 +397,7 @@ fn empty_local_alternative_does_not_discard_words_still_processing_in_cloud() {
     daemon.send(r#"{"op":"dictateEnd"}"#);
     daemon.next_op("wisprKey");
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     daemon.send(&format!(r#"{{"op":"localAlternative","id":{id}}}"#));
     assert_eq!(daemon.next_op("cloudEmpty")["id"], id);
     daemon.send(&format!(r#"{{"op":"localAlternative","id":{id}}}"#));
@@ -420,7 +420,7 @@ fn cloud_wins_once_while_the_local_alternative_is_still_processing() {
     daemon.send(r#"{"op":"dictateEnd"}"#);
     daemon.next_op("wisprKey");
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     daemon.send(&format!(r#"{{"op":"localAlternative","id":{id}}}"#));
     daemon.send(
         r#"{"op":"cloudTranscript","request":"winner","uuid":"cloud-wins","text":"cloud words"}"#,
@@ -448,17 +448,582 @@ fn a_cancel_before_wispr_starts_never_delivers_or_holds_its_key() {
     assert_eq!(daemon.next_op("click")["action"], "cancel");
     assert_eq!(daemon.next_op("wisprKey"), wispr_key("ptt", false));
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     daemon.send(r#"{"op":"cloudTranscript","request":"cancelled","uuid":"cancelled-before-start","text":"discard"}"#);
     assert_eq!(daemon.next_op("cloudDelivery")["applied"], true);
 }
 
-/// Run against the SDK's real broker, isolated from the user's service:
+fn test_png_icon_b64(rgba: [u8; 4]) -> String {
+    use image::ImageEncoder;
+    let img = image::RgbaImage::from_pixel(8, 8, image::Rgba(rgba));
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    dictation_api::encode_png_base64(&bytes).unwrap()
+}
+
+/// Helper process providing a second OS PID for multi-app DDP 0.1 focus tests.
+#[test]
+fn test_consumer_helper() {
+    use dictation_api::{ApplicationInfo, CORE_FEATURES, Consumer};
+    let Some(endpoint) = std::env::var_os("WISPR_TEST_CONSUMER_ENDPOINT") else {
+        return;
+    };
+    let id = std::env::var("WISPR_TEST_CONSUMER_ID").unwrap_or_else(|_| "org.test.b".into());
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: id.clone(),
+            name: id,
+            icon_png: Some(test_png_icon_b64([0, 0, 255, 255])),
+        },
+        CORE_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+        Some(std::path::Path::new(&endpoint)),
+    )
+    .unwrap();
+    let mut out = std::io::stdout().lock();
+    writeln!(out, r#"{{"ready":true}}"#).unwrap();
+    out.flush().unwrap();
+    for line in BufReader::new(std::io::stdin()).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let reply = match req["op"].as_str().unwrap() {
+            "next_event" => {
+                let ms = req["ms"].as_u64().unwrap_or(3000);
+                match consumer.next_event(Duration::from_millis(ms)) {
+                    Ok(ev) => serde_json::json!({ "ok": ev }),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                }
+            }
+            "accept" => {
+                let session = req["session"].as_str().unwrap();
+                match consumer.accept(session, None) {
+                    Ok(snap) => serde_json::json!({ "ok": snap }),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                }
+            }
+            "decline" => {
+                let session = req["session"].as_str().unwrap();
+                match consumer.decline(session) {
+                    Ok(()) => serde_json::json!({ "ok": true }),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                }
+            }
+            "start" => match consumer.start(None) {
+                Ok(snap) => serde_json::json!({ "ok": snap }),
+                Err(e) => serde_json::json!({ "error": e.to_string() }),
+            },
+            "claim" => match consumer.claim(None) {
+                Ok(snap) => serde_json::json!({ "ok": snap }),
+                Err(e) => serde_json::json!({ "error": e.to_string() }),
+            },
+            "end" => {
+                let session = req["session"].as_str().unwrap();
+                match consumer.end(session) {
+                    Ok(res) => serde_json::json!({ "ok": res }),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                }
+            }
+            "ack" => {
+                let session = req["session"].as_str().unwrap();
+                let applied = req["applied"].as_bool().unwrap();
+                let msg = req["message"].as_str().map(String::from);
+                match consumer.ack(session, applied, msg) {
+                    Ok(()) => serde_json::json!({ "ok": true }),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                }
+            }
+            "cancel" => {
+                let session = req["session"].as_str().unwrap();
+                let code = req["code"].as_str().map(String::from);
+                match consumer.cancel(session, code, None) {
+                    Ok(()) => serde_json::json!({ "ok": true }),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                }
+            }
+            other => serde_json::json!({ "error": format!("unknown op {other}") }),
+        };
+        writeln!(out, "{reply}").unwrap();
+        out.flush().unwrap();
+    }
+}
+
+struct RemoteConsumer {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl RemoteConsumer {
+    fn spawn(endpoint: &std::path::Path, id: &str) -> Self {
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args(["--exact", "test_consumer_helper", "--nocapture"])
+            .env("WISPR_TEST_CONSUMER_ENDPOINT", endpoint)
+            .env("WISPR_TEST_CONSUMER_ID", id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "consumer helper exited early");
+            if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                if val["ready"] == true {
+                    break;
+                }
+            }
+        }
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn call(&mut self, req: Value) -> Value {
+        writeln!(self.stdin, "{req}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        assert!(self.stdout.read_line(&mut line).unwrap() > 0);
+        let val: Value = serde_json::from_str(line.trim()).unwrap();
+        assert!(val.get("error").is_none(), "remote consumer error: {val}");
+        val["ok"].clone()
+    }
+
+    fn next_event(&mut self, ms: u64) -> Option<dictation_api::ConsumerEvent> {
+        let val = self.call(serde_json::json!({ "op": "next_event", "ms": ms }));
+        if val.is_null() {
+            None
+        } else {
+            Some(serde_json::from_value(val).unwrap())
+        }
+    }
+}
+
+impl Drop for RemoteConsumer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_closed() {
+    use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
+    use dictation_api::{
+        ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest,
+        SessionPhase, Transport, FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_VISUALIZATION,
+        PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::tempdir().unwrap();
+    let sock = home.path().join("provider.sock");
+    let endpoint = home.path().join("endpoint.json");
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::fs::write(
+        &endpoint,
+        serde_json::to_vec(&Endpoint {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+            transport: Transport::Unix,
+            consumer: None,
+            provider: Some(sock.to_string_lossy().into_owned()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (broker_done_tx, broker_done_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
+            s.write_all(bytes).unwrap();
+            s.flush().unwrap();
+        };
+
+        // 1. Handshake: hello(0, 1) with ["visualization", "end_intent", "context"].
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        let features = match cmd.parse_provider_request().unwrap() {
+            ProviderRequest::Hello {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                name,
+                features,
+            } => {
+                assert_eq!(name, "Wispr Flow");
+                assert!(features.iter().any(|f| f == FEATURE_VISUALIZATION));
+                assert!(features.iter().any(|f| f == FEATURE_END_INTENT));
+                assert!(features.iter().any(|f| f == FEATURE_CONTEXT));
+                features
+            }
+            other => panic!("expected hello, got {other:?}"),
+        };
+        send(
+            &mut stream,
+            &encode_ok(
+                cmd.id,
+                &HelloReply {
+                    major: PROTOCOL_MAJOR,
+                    minor: PROTOCOL_MINOR,
+                    features: features.clone(),
+                },
+            )
+            .unwrap(),
+        );
+
+        // 2. Consumer-initiated start_session (hands-free local capture).
+        send(
+            &mut stream,
+            &encode_event(&ProviderEvent::StartSession {
+                session: "s-consumer-start".into(),
+                captured: true,
+                target: Some(ApplicationInfo {
+                    id: "org.test.app".into(),
+                    name: "App".into(),
+                    icon_png: Some(test_png_icon_b64([255, 0, 0, 255])),
+                }),
+                context: None,
+                features: features.clone(),
+            })
+            .unwrap(),
+        );
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        assert!(matches!(
+            cmd.parse_provider_request().unwrap(),
+            ProviderRequest::StartResult {
+                session,
+                accepted: true,
+                ..
+            } if session == "s-consumer-start"
+        ));
+        send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+
+        // Second start_session while busy MUST be rejected with accepted: false.
+        send(
+            &mut stream,
+            &encode_event(&ProviderEvent::StartSession {
+                session: "s-busy".into(),
+                captured: true,
+                target: None,
+                context: None,
+                features: features.clone(),
+            })
+            .unwrap(),
+        );
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            if let ProviderRequest::StartResult {
+                session, accepted, ..
+            } = req
+            {
+                assert_eq!(session, "s-busy");
+                assert!(!accepted, "busy daemon must reject concurrent start_session");
+                break;
+            }
+        }
+
+        // Send end_requested for the hands-free session -> daemon MUST accept resolve_end,
+        // stop capture, transcribe, and complete with "local words".
+        send(
+            &mut stream,
+            &encode_event(&ProviderEvent::EndRequested {
+                session: "s-consumer-start".into(),
+                request_id: 1,
+            })
+            .unwrap(),
+        );
+        let mut resolved_end = false;
+        let mut saw_processing_status = false;
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            match req {
+                ProviderRequest::ResolveEnd {
+                    session,
+                    request_id: 1,
+                    accepted: true,
+                    ..
+                } if session == "s-consumer-start" => {
+                    resolved_end = true;
+                }
+                ProviderRequest::Status { session, status }
+                    if session == "s-consumer-start"
+                        && status.phase == SessionPhase::Processing =>
+                {
+                    saw_processing_status = true;
+                }
+                ProviderRequest::Complete {
+                    session,
+                    transcript,
+                } if session == "s-consumer-start" => {
+                    assert!(resolved_end, "resolve_end must precede complete");
+                    assert!(saw_processing_status, "processing status expected");
+                    assert_eq!(transcript.text, "local words");
+                    assert!(!transcript.submit);
+                    send(
+                        &mut stream,
+                        &encode_event(&ProviderEvent::Finished {
+                            session,
+                            applied: true,
+                            message: None,
+                        })
+                        .unwrap(),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Provider-initiated PTT cloud dictation: end_requested MUST be rejected
+        //    with user_continuing, retryWaiting(offline) emits ProviderStatus, and
+        //    empty text with submit=true calls complete({ text: "", submit: true })!
+        let sid = loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            match cmd.parse_provider_request().unwrap() {
+                ProviderRequest::Begin => {
+                    let sid = "s-ptt-cloud".to_string();
+                    send(
+                        &mut stream,
+                        &encode_ok(cmd.id, &BeginReply { session: sid.clone() }).unwrap(),
+                    );
+                    send(
+                        &mut stream,
+                        &encode_event(&ProviderEvent::TargetUpdated {
+                            session: sid.clone(),
+                            captured: true,
+                            target: Some(ApplicationInfo {
+                                id: "org.test.chat".into(),
+                                name: "Chat".into(),
+                                icon_png: Some(test_png_icon_b64([0, 255, 0, 255])),
+                            }),
+                            context: None,
+                            features: features.clone(),
+                        })
+                        .unwrap(),
+                    );
+                    break sid;
+                }
+                _ => send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap()),
+            }
+        };
+
+        send(
+            &mut stream,
+            &encode_event(&ProviderEvent::EndRequested {
+                session: sid.clone(),
+                request_id: 1,
+            })
+            .unwrap(),
+        );
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            if let ProviderRequest::ResolveEnd {
+                session,
+                request_id: 1,
+                accepted,
+                code,
+                ..
+            } = req
+            {
+                assert_eq!(session, sid);
+                assert!(!accepted, "PTT held must reject end_requested");
+                assert_eq!(code.as_deref(), Some("user_continuing"));
+                break;
+            }
+        }
+
+        let _ = broker_done_tx.send("ptt-rejected");
+
+        let mut saw_offline_retry = false;
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            match req {
+                ProviderRequest::Status { session, status }
+                    if session == sid
+                        && status.phase == SessionPhase::Processing
+                        && status.state == "retrying"
+                        && status.code.as_deref() == Some("offline")
+                        && status.retry_after_ms == Some(2000) =>
+                {
+                    saw_offline_retry = true;
+                }
+                ProviderRequest::Complete {
+                    session,
+                    transcript,
+                } if session == sid => {
+                    assert!(saw_offline_retry, "expected offline retrying status before complete");
+                    assert_eq!(transcript.text, "");
+                    assert!(transcript.submit, "empty transcript with submit=true is valid");
+                    send(
+                        &mut stream,
+                        &encode_event(&ProviderEvent::Finished {
+                            session,
+                            applied: true,
+                            message: None,
+                        })
+                        .unwrap(),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // 4. Fail-closed finished(applied: false) -> cloudDelivery { applied: false, fallback: false }.
+        let fail_sid = loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            match cmd.parse_provider_request().unwrap() {
+                ProviderRequest::Begin => {
+                    let sid = "s-fail-closed".to_string();
+                    send(
+                        &mut stream,
+                        &encode_ok(cmd.id, &BeginReply { session: sid.clone() }).unwrap(),
+                    );
+                    send(
+                        &mut stream,
+                        &encode_event(&ProviderEvent::TargetUpdated {
+                            session: sid.clone(),
+                            captured: true,
+                            target: Some(ApplicationInfo {
+                                id: "org.test.chat".into(),
+                                name: "Chat".into(),
+                                icon_png: None,
+                            }),
+                            context: None,
+                            features: features.clone(),
+                        })
+                        .unwrap(),
+                    );
+                    break sid;
+                }
+                _ => send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap()),
+            }
+        };
+        loop {
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            if matches!(req, ProviderRequest::Complete { ref session, .. } if session == &fail_sid) {
+                send(
+                    &mut stream,
+                    &encode_event(&ProviderEvent::Finished {
+                        session: fail_sid,
+                        applied: false,
+                        message: Some("field destroyed".into()),
+                    })
+                    .unwrap(),
+                );
+                break;
+            }
+        }
+        let _ = broker_done_tx.send("all-done");
+    });
+
+    let (_tone, path, _) = tone_file(16000);
+    let (_model, config, _) = working_asr_config();
+    let mut daemon = Daemon::start_with_env(
+        &format!("cat {path}"),
+        &["--asr-config", &config],
+        &[("DICTATION_API_HOME", home.path().to_str().unwrap())],
+    );
+
+    // Consumer-initiated local dictation completes with transcript "local words" and NO insertTranscript.
+    assert_eq!(daemon.next_op("transcript")["text"], "local words");
+
+    // Start PTT cloud dictation.
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+    let cloud_id = daemon.next_op("cloudStart")["id"].as_u64().unwrap();
+    daemon.next_op("wisprKey");
+    daemon.send(r#"{"op":"start","uuid":"ptt-submit-only"}"#);
+    daemon.next_op("started");
+    assert_eq!(
+        broker_done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "ptt-rejected"
+    );
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    daemon.next_op("wisprKey");
+    daemon.send(r#"{"op":"stop"}"#);
+    daemon.until("done");
+    daemon.send(&format!(
+        r#"{{"op":"cloudState","value":"retryWaiting","id":{cloud_id},"attempt":1,"retryAfterMs":2000,"reason":"offline"}}"#
+    ));
+    daemon.send(
+        r#"{"op":"cloudTranscript","request":"submit-only","uuid":"ptt-submit-only","text":"","submit":true}"#,
+    );
+    let delivery = daemon.next_op("cloudDelivery");
+    assert_eq!(delivery["applied"], true);
+    assert_eq!(delivery["fallback"], false);
+
+    // Fail-closed delivery when Broker reports Finished { applied: false }.
+    daemon.send(r#"{"op":"cloudState","value":"idle"}"#);
+    daemon.send(r#"{"op":"start","uuid":"fail-closed-mock"}"#);
+    daemon.next_op("started");
+    daemon.send(r#"{"op":"stop"}"#);
+    daemon.until("done");
+    daemon.send(
+        r#"{"op":"cloudTranscript","request":"fc","uuid":"fail-closed-mock","text":"secret"}"#,
+    );
+    let delivery = daemon.next_op("cloudDelivery");
+    assert_eq!(delivery["applied"], false);
+    assert_eq!(delivery["fallback"], false);
+    assert_eq!(delivery["error"], "field destroyed");
+
+    assert_eq!(
+        broker_done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "all-done"
+    );
+    server.join().unwrap();
+}
+
+/// Run against the SDK's real DDP 0.1 broker, isolated from the user's service:
 /// DICTATION_BROKER_EXE=/path/to/dictation-broker cargo test --test daemon broker_routes -- --ignored
 #[test]
 #[ignore = "requires DICTATION_BROKER_EXE"]
 fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
-    use dictation_api::{Application, AudioFeatures, Client, Event as BrokerEvent};
+    use dictation_api::{
+        ApplicationInfo, CORE_FEATURES, Consumer, ConsumerEvent, SessionPhase,
+    };
+    use std::os::unix::net::UnixStream;
+
     struct Broker(Child);
     impl Drop for Broker {
         fn drop(&mut self) {
@@ -466,13 +1031,16 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
             let _ = self.0.wait();
         }
     }
+
     let home = tempfile::tempdir().unwrap();
+    let control = home.path().join("control.sock");
     let _broker = Broker(
         Command::new(std::env::var_os("DICTATION_BROKER_EXE").expect("broker executable"))
             .arg("run")
             .env("DICTATION_API_HOME", home.path())
             .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
             .env("DICTATION_API_NO_DBUS", "1")
+            .env("DICTATION_BROKER_TEST_CONTROL_SOCK", &control)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -480,70 +1048,104 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
     );
     let endpoint = home.path().join("endpoint.json");
     let until = std::time::Instant::now() + Duration::from_secs(5);
-    while !endpoint.exists() {
+    while !endpoint.exists() || !control.exists() {
         assert!(std::time::Instant::now() < until, "broker startup");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let application = |id: &str| {
-        Application {
-        id: id.into(), name: id.into(), process_id: std::process::id(),
-        icon: Some("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8'/></svg>".into()),
-    }
+
+    let focus = |pid: u32, app: &str| {
+        let mut stream = UnixStream::connect(&control).unwrap();
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({ "op": "focus", "pid": pid, "app": app })
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let val: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(val["ok"], true, "focus failed: {val}");
     };
-    let a = Client::connect(application("a"), Some(&endpoint)).unwrap();
-    let b = Client::connect(application("b"), Some(&endpoint)).unwrap();
-    let event = |client: &Client| loop {
+
+    let all_features: Vec<String> = CORE_FEATURES.iter().map(|s| (*s).to_string()).collect();
+    let a = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.a".into(),
+            name: "App A".into(),
+            icon_png: Some(test_png_icon_b64([255, 0, 0, 255])),
+        },
+        all_features.clone(),
+        Some(&endpoint),
+    )
+    .unwrap();
+    let mut b = RemoteConsumer::spawn(&endpoint, "org.test.b");
+
+    let next_non_status = |client: &Consumer| loop {
         let event = client
             .next_event(Duration::from_secs(3))
             .unwrap()
             .expect("broker event");
-        if !matches!(event, BrokerEvent::Processing { .. }) {
+        if !matches!(event, ConsumerEvent::Status { .. }) {
             break event;
         }
     };
-    let offer = |client: &Client| match event(client) {
-        BrokerEvent::Offer { session, .. } => session,
-        e => panic!("expected offer, got {e:?}"),
+    let next_non_status_b = |client: &mut RemoteConsumer| loop {
+        let event = client.next_event(3000).expect("broker event b");
+        if !matches!(event, ConsumerEvent::Status { .. }) {
+            break event;
+        }
     };
+    let offer_a = |client: &Consumer| match next_non_status(client) {
+        ConsumerEvent::Offer { session, .. } => session,
+        e => panic!("expected offer for a, got {e:?}"),
+    };
+    let offer_b = |client: &mut RemoteConsumer| match next_non_status_b(client) {
+        ConsumerEvent::Offer { session, .. } => session,
+        e => panic!("expected offer for b, got {e:?}"),
+    };
+
     let mut daemon = Daemon::start_with_env(
         "sleep 30",
         &[],
         &[("DICTATION_API_HOME", home.path().to_str().unwrap())],
     );
-    a.activate().unwrap();
+
+    focus(std::process::id(), "a");
     daemon.send(r#"{"op":"start","uuid":"direct"}"#);
     daemon.next_op("started");
-    let session = offer(&a);
-    b.activate().unwrap(); // Changing focus cannot retarget the captured session.
-    a.respond(
-        &session,
-        true,
-        AudioFeatures {
-            level: true,
-            spectrum: true,
-        },
-    )
-    .unwrap();
+    let session = offer_a(&a);
+    // Changing focus cannot retarget the captured session.
+    focus(b.pid(), "b");
+    a.accept(&session, None).unwrap();
+    // Wait briefly for TargetUpdated to reach the daemon before sending level.
+    std::thread::sleep(Duration::from_millis(50));
     daemon.send(r#"{"op":"level","value":0.7}"#);
-    assert!(
-        matches!(event(&a), BrokerEvent::Audio { frame, .. } if frame.level == Some(0.7) && frame.spectrum.is_none())
-    );
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Visualization { frame, .. }
+            if (frame.level - 0.7).abs() < 1e-6 && frame.bands.is_none()
+    ));
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     daemon.send(r#"{"op":"cloudState","value":"idle"}"#);
+
     // The next dictation may start before the older transcript arrives.
     daemon.send(r#"{"op":"start","uuid":"declined"}"#);
     daemon.next_op("started");
-    b.respond(&offer(&b), false, AudioFeatures::default())
-        .unwrap();
+    let b_declined = offer_b(&mut b);
+    b.call(serde_json::json!({ "op": "decline", "session": b_declined }));
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
+
     daemon.send(r#"{"op":"cloudTranscript","request":"one","uuid":"direct","text":"captured field","submit":true}"#);
-    assert!(
-        matches!(event(&a), BrokerEvent::Transcript { transcript, .. } if transcript.text == "captured field" && transcript.submit)
-    );
-    assert!(b.next_event(Duration::from_millis(50)).unwrap().is_none());
-    a.acknowledge(&session, true, None).unwrap();
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Transcript { transcript, .. }
+            if transcript.text == "captured field" && transcript.submit
+    ));
+    assert!(b.next_event(50).is_none());
+    a.ack(&session, true, None).unwrap();
     let result = daemon.next_op("cloudDelivery");
     assert_eq!(result["applied"], true);
     assert_eq!(result["fallback"], false);
@@ -555,40 +1157,50 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
     assert_eq!(daemon.next_op("cloudDelivery")["fallback"], true);
     daemon.send(r#"{"op":"status","value":"idle"}"#);
 
+    // Fail-closed delivery: ack(applied: false) NEVER falls back to global typing.
     daemon.send(r#"{"op":"start","uuid":"failed"}"#);
     daemon.next_op("started");
-    let session = offer(&b);
-    b.respond(&session, true, AudioFeatures::default()).unwrap();
+    let b_failed = offer_b(&mut b);
+    b.call(serde_json::json!({ "op": "accept", "session": b_failed }));
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     daemon.send(r#"{"op":"cloudTranscript","request":"three","uuid":"failed","text":"keep out of other windows"}"#);
-    assert!(matches!(event(&b), BrokerEvent::Transcript { .. }));
-    b.acknowledge(&session, false, Some("field destroyed".into()))
-        .unwrap();
+    assert!(matches!(
+        next_non_status_b(&mut b),
+        ConsumerEvent::Transcript { .. }
+    ));
+    b.call(serde_json::json!({
+        "op": "ack",
+        "session": b_failed,
+        "applied": false,
+        "message": "field destroyed"
+    }));
     let result = daemon.next_op("cloudDelivery");
     assert_eq!(result["applied"], false);
     assert_eq!(result["fallback"], false);
     assert_eq!(result["error"], "field destroyed");
 
+    // Overlapping queued cloud sessions keep each session's original Consumer target.
     daemon.send(r#"{"op":"cloudState","value":"idle"}"#);
     daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
     let busy_id = daemon.next_op("cloudStart")["id"].as_u64().unwrap();
     daemon.next_op("wisprKey");
-    let busy = offer(&b);
-    b.respond(&busy, true, AudioFeatures::default()).unwrap();
+    let busy = offer_b(&mut b);
+    b.call(serde_json::json!({ "op": "accept", "session": busy }));
     daemon.send(r#"{"op":"start","uuid":"busy"}"#);
     daemon.next_op("started");
     daemon.send(r#"{"op":"dictateEnd"}"#);
     daemon.next_op("wisprKey");
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
-    a.activate().unwrap();
+    daemon.until("done");
+
+    focus(std::process::id(), "a");
     daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
-    let queued = offer(&a); // Offered now, before Wispr can start this job.
-    a.respond(&queued, true, AudioFeatures::default()).unwrap();
+    let queued = offer_a(&a); // Offered now, before Wispr can start this job.
+    a.accept(&queued, None).unwrap();
     daemon.send(r#"{"op":"dictateEnd"}"#);
     daemon.quiet(50);
-    b.activate().unwrap();
+    focus(b.pid(), "b");
     daemon.send(&format!(
         r#"{{"op":"cloudState","value":"idle","id":{busy_id}}}"#
     ));
@@ -597,85 +1209,158 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
     daemon.next_op("started");
     daemon.next_op("wisprKey");
     daemon.send(r#"{"op":"stop"}"#);
-    daemon.next_op("done");
+    daemon.until("done");
     // A stale completion cannot release the newer job's Wispr slot.
     daemon.send(&format!(
         r#"{{"op":"cloudState","value":"idle","id":{busy_id}}}"#
     ));
     daemon.send(r#"{"op":"cloudTranscript","request":"queued-delivery","uuid":"queued","text":"original queued app"}"#);
-    assert!(
-        matches!(event(&a), BrokerEvent::Transcript { transcript, .. } if transcript.text == "original queued app")
-    );
-    a.acknowledge(&queued, true, None).unwrap();
+    match next_non_status(&a) {
+        ConsumerEvent::Transcript { transcript, .. }
+            if transcript.text == "original queued app" => {}
+        other => panic!("expected queued transcript for a, got {other:?}"),
+    }
+    a.ack(&queued, true, None).unwrap();
     assert_eq!(daemon.next_op("cloudDelivery")["applied"], true);
-    // This app also owns the older busy job, whose capture has now ended.
-    if let Some(event) = b.next_event(Duration::from_millis(50)).unwrap() {
-        assert!(matches!(event, BrokerEvent::Processing { .. }));
+
+    // Heartbeat keeps the earlier `busy` session alive past STALL_TIMEOUT (1 s) without stalling!
+    std::thread::sleep(Duration::from_millis(1200));
+    while let Some(ev) = b.next_event(20) {
+        if let ConsumerEvent::Status { session, status } = ev {
+            if session == busy {
+                assert!(!status.stalled, "heartbeat must prevent stall on Processing session");
+            }
+        }
     }
 
-    let c = Client::connect(application("lifecycle"), Some(&endpoint)).unwrap();
-    c.activate().unwrap();
+    // Drop first daemon before starting lifecycle daemon so only one Provider handles start/begin.
+    drop(daemon);
+    // Drain any provider_disconnected for `busy` on b.
+    while b.next_event(50).is_some() {}
+
     let (_model, config, _) = working_asr_config();
     let mut lifecycle = Daemon::start_with_env(
         "sleep 30",
         &["--asr-config", &config],
         &[("DICTATION_API_HOME", home.path().to_str().unwrap())],
     );
-    lifecycle.send(r#"{"op":"dictate","backend":"local"}"#);
-    let cancelled_local = offer(&c);
-    c.respond(&cancelled_local, true, AudioFeatures::default())
-        .unwrap();
-    lifecycle.send(r#"{"op":"dictateCancel"}"#);
-    assert!(
-        matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == cancelled_local)
-    );
+    focus(std::process::id(), "a");
+    // Wait until the persistent Provider worker completes `hello` with the Broker.
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let snap = loop {
+        match a.start(None) {
+            Ok(snap) => break snap,
+            Err(dictation_api::Error::Broker(err))
+                if err.code == dictation_api::error_codes::PROVIDER_UNAVAILABLE
+                    && std::time::Instant::now() < start_deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => panic!("consumer start failed: {err}"),
+        }
+    };
+    let started_sid = snap.session.clone();
+    let end_reply = a.end(&started_sid).unwrap();
+    assert!(end_reply.accepted, "hands-free Consumer start must accept end");
+    // sleep 30 has no audio -> cancels with no_speech.
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, code, .. }
+            if session == started_sid && code == "no_speech"
+    ));
+    assert_eq!(lifecycle.next_op("transcript")["text"], "");
 
+    // PTT held rejects Consumer `end` with `user_continuing`, then cancels on dictateCancel.
+    lifecycle.send(r#"{"op":"dictate","backend":"local"}"#);
+    let cancelled_local = offer_a(&a);
+    a.accept(&cancelled_local, None).unwrap();
+    let ptt_end = a.end(&cancelled_local).unwrap();
+    assert!(!ptt_end.accepted, "PTT held must reject end");
+    assert_eq!(ptt_end.code.as_deref(), Some("user_continuing"));
+    lifecycle.send(r#"{"op":"dictateCancel"}"#);
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, code, .. }
+            if session == cancelled_local && code == "user_cancelled"
+    ));
+
+    // Processing lifecycle & retry status.
     lifecycle.send(r#"{"op":"dictate","backend":"wispr"}"#);
     lifecycle.next_op("cloudStart");
     lifecycle.next_op("wisprKey");
-    let processing = offer(&c);
-    c.respond(&processing, true, AudioFeatures::default())
-        .unwrap();
+    let processing = offer_a(&a);
+    a.accept(&processing, None).unwrap();
     lifecycle.send(r#"{"op":"start","uuid":"processing-lifecycle"}"#);
     lifecycle.next_op("started");
     lifecycle.send(r#"{"op":"dictateEnd"}"#);
     lifecycle.next_op("wisprKey");
-    assert!(
-        matches!(c.next_event(Duration::from_secs(3)).unwrap(), Some(BrokerEvent::Processing { session }) if session == processing)
-    );
+    assert!(matches!(
+        a.next_event(Duration::from_secs(3)).unwrap(),
+        Some(ConsumerEvent::Status { session, status })
+            if session == processing
+                && status.phase == SessionPhase::Processing
+                && status.state == "ok"
+                && !status.stalled
+    ));
     lifecycle.send(r#"{"op":"stop"}"#);
     lifecycle.next_op("done");
 
     lifecycle.send(r#"{"op":"dictate","backend":"wispr"}"#);
-    let cancelled_queued = offer(&c);
-    c.respond(&cancelled_queued, true, AudioFeatures::default())
-        .unwrap();
+    let cancelled_queued = offer_a(&a);
+    a.accept(&cancelled_queued, None).unwrap();
     lifecycle.send(r#"{"op":"dictateCancel"}"#);
-    assert!(
-        matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == cancelled_queued)
-    );
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, .. } if session == cancelled_queued
+    ));
     lifecycle.send(r#"{"op":"cloudState","value":"dismissed"}"#);
-    assert!(matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == processing));
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, .. } if session == processing
+    ));
 
     lifecycle.send(r#"{"op":"start","uuid":"external-cancel"}"#);
     lifecycle.next_op("started");
-    let external = offer(&c);
-    c.respond(&external, true, AudioFeatures::default())
-        .unwrap();
+    let external = offer_a(&a);
+    a.accept(&external, None).unwrap();
     lifecycle.send(r#"{"op":"dictateCancel"}"#);
     lifecycle.next_op("click");
-    assert!(matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == external));
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, .. } if session == external
+    ));
 
     lifecycle.send(r#"{"op":"cloudState","value":"dismissed"}"#);
     lifecycle.send(r#"{"op":"start","uuid":"empty-transcript"}"#);
     lifecycle.next_op("started");
-    let empty = offer(&c);
-    c.respond(&empty, true, AudioFeatures::default()).unwrap();
+    let empty = offer_a(&a);
+    a.accept(&empty, None).unwrap();
     lifecycle.send(r#"{"op":"stop"}"#);
     lifecycle.next_op("done");
     lifecycle
         .send(r#"{"op":"cloudTranscript","request":"empty","uuid":"empty-transcript","text":" "}"#);
-    assert!(matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == empty));
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, code, .. }
+            if session == empty && code == "no_speech"
+    ));
+    assert_eq!(lifecycle.next_op("cloudDelivery")["applied"], true);
+
+    // Submit-only dictation (empty text + submit: true) delivers as Transcript!
+    lifecycle.send(r#"{"op":"cloudState","value":"idle"}"#);
+    lifecycle.send(r#"{"op":"start","uuid":"submit-only-real"}"#);
+    lifecycle.next_op("started");
+    let submit_only = offer_a(&a);
+    a.accept(&submit_only, None).unwrap();
+    lifecycle.send(r#"{"op":"stop"}"#);
+    lifecycle.next_op("done");
+    lifecycle.send(r#"{"op":"cloudTranscript","request":"sub","uuid":"submit-only-real","text":"","submit":true}"#);
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Transcript { session, transcript }
+            if session == submit_only && transcript.text.is_empty() && transcript.submit
+    ));
+    a.ack(&submit_only, true, None).unwrap();
     assert_eq!(lifecycle.next_op("cloudDelivery")["applied"], true);
 
     // Wispr can finish without ever issuing PasteText. Its exact terminal
@@ -683,40 +1368,46 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
     lifecycle.send(r#"{"op":"cloudState","value":"idle"}"#);
     lifecycle.send(r#"{"op":"start","uuid":"empty-without-paste"}"#);
     lifecycle.next_op("started");
-    let empty = offer(&c);
-    c.respond(&empty, true, AudioFeatures::default()).unwrap();
+    let empty = offer_a(&a);
+    a.accept(&empty, None).unwrap();
     lifecycle.send(r#"{"op":"stop"}"#);
     lifecycle.next_op("done");
     lifecycle.send(r#"{"op":"cloudState","value":"idle"}"#);
     lifecycle.send(r#"{"op":"cloudEmpty","uuid":"empty-without-paste"}"#);
     lifecycle.next_op("cloudEmpty");
-    assert!(matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == empty));
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, code, .. }
+            if session == empty && code == "no_speech"
+    ));
     lifecycle.send(r#"{"op":"cloudTranscript","request":"retired-empty","uuid":"empty-without-paste","text":"late duplicate"}"#);
     assert_eq!(lifecycle.next_op("cloudDelivery")["applied"], true);
 
     // A recording with no captured samples also terminates through local
     // recognition, without sending an empty Transcript/submit to the app.
     lifecycle.send(r#"{"op":"dictate","backend":"local"}"#);
-    let empty_local = offer(&c);
-    c.respond(&empty_local, true, AudioFeatures::default())
-        .unwrap();
+    let empty_local = offer_a(&a);
+    a.accept(&empty_local, None).unwrap();
     lifecycle.send(r#"{"op":"dictateEnd"}"#);
-    assert!(matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == empty_local));
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, code, .. }
+            if session == empty_local && code == "no_speech"
+    ));
     assert_eq!(lifecycle.next_op("transcript")["text"], "");
 
     lifecycle.send(r#"{"op":"dictate","backend":"wispr"}"#);
     let id = lifecycle.next_op("cloudStart")["id"].as_u64().unwrap();
     lifecycle.next_op("wisprKey");
-    let empty_retry = offer(&c);
-    c.respond(&empty_retry, true, AudioFeatures::default())
-        .unwrap();
+    let empty_retry = offer_a(&a);
+    a.accept(&empty_retry, None).unwrap();
     lifecycle.send(r#"{"op":"start","uuid":"empty-local-retry"}"#);
     lifecycle.next_op("started");
     lifecycle.send(r#"{"op":"dictateEnd"}"#);
     lifecycle.next_op("wisprKey");
     lifecycle.send(r#"{"op":"stop"}"#);
     lifecycle.next_op("done");
-    lifecycle.send(r#"{"op":"cloudState","value":"retrying"}"#);
+    lifecycle.send(r#"{"op":"cloudState","value":"retrying","reason":"offline"}"#);
     lifecycle.send(&format!(r#"{{"op":"localAlternative","id":{id}}}"#));
     assert_eq!(lifecycle.next_op("cloudEmpty")["id"], id);
     // The shim stops retrying once the local recognizer confirms no words.
@@ -724,7 +1415,11 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
         r#"{{"op":"cloudState","value":"empty","id":{id}}}"#
     ));
     lifecycle.next_op("cloudEmpty");
-    assert!(matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == empty_retry));
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, code, .. }
+            if session == empty_retry && code == "no_speech"
+    ));
     lifecycle.send(&format!(r#"{{"op":"localAlternative","id":{id}}}"#));
     lifecycle.quiet(300);
 
@@ -733,9 +1428,8 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
     lifecycle.send(r#"{"op":"dictate","backend":"wispr"}"#);
     let id = lifecycle.next_op("cloudStart")["id"].as_u64().unwrap();
     lifecycle.next_op("wisprKey");
-    let empty_after_idle = offer(&c);
-    c.respond(&empty_after_idle, true, AudioFeatures::default())
-        .unwrap();
+    let empty_after_idle = offer_a(&a);
+    a.accept(&empty_after_idle, None).unwrap();
     lifecycle.send(r#"{"op":"start","uuid":"empty-after-idle"}"#);
     lifecycle.next_op("started");
     lifecycle.send(r#"{"op":"dictateEnd"}"#);
@@ -745,9 +1439,11 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
     lifecycle.send(r#"{"op":"cloudState","value":"idle"}"#);
     lifecycle.send(&format!(r#"{{"op":"localAlternative","id":{id}}}"#));
     assert_eq!(lifecycle.next_op("cloudEmpty")["id"], id);
-    assert!(
-        matches!(event(&c), BrokerEvent::Cancelled { session, .. } if session == empty_after_idle)
-    );
+    assert!(matches!(
+        next_non_status(&a),
+        ConsumerEvent::Ended { session, code, .. }
+            if session == empty_after_idle && code == "no_speech"
+    ));
 }
 
 impl Drop for Daemon {

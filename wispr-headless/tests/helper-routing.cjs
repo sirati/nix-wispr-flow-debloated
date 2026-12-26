@@ -44,7 +44,9 @@ test("Wispr's retry notice is handled automatically while queued recording stays
   assert.equal(sent[0].value, "retryWaiting");
   assert.equal(sent[0].attempt, 1);
   assert.equal(sent[0].retryAfterMs, 20);
+  assert.equal(sent[0].reason, "network_error");
   assert.equal(sent.at(-1).value, "retrying");
+  assert.equal(sent.at(-1).reason, "network_error");
   retry.status("retrying");
   retry.status("idle");
   assert.equal(retry.active, 1, "idle before the async paste finishes cannot release queued audio");
@@ -55,6 +57,28 @@ test("Wispr's retry notice is handled automatically while queued recording stays
   retry.start(2); retry.notice(notice); retry.close();
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(retried.length, 1, "closing cancels automatic retries");
+});
+
+test("NoInternet notices report offline retry reason even when error status arrives first", async () => {
+  const sent = [];
+  const retry = testing.createCloudRetry((message) => sent.push(message), async () => ({
+    status: "formatted",
+    text: "back online",
+  }), 25);
+  retry.start(1);
+  retry.recording();
+  retry.status("error");
+  assert.equal(sent[0].value, "retryWaiting");
+  assert.equal(sent[0].reason, "network_error");
+  assert.equal(retry.notice({ type: "NoInternet" }), true);
+  assert.equal(sent[1].value, "retryWaiting");
+  assert.equal(sent[1].reason, "offline");
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  const running = sent.find((m) => m.value === "retrying");
+  assert.ok(running);
+  assert.equal(running.reason, "offline");
+  assert.equal(sent.at(-1).value, "idle");
+  retry.close();
 });
 
 test("silent Retry failures repeat, stale processing does not stop Retry, and a new job cancels the timer", async () => {

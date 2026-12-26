@@ -460,12 +460,17 @@ fn finish_cloud(
     let (rest, timing) = capture.recording.finish_retained(clock_ms);
     cloud.feed(capture.id, &rest);
     cloud.end(capture.id, timing);
+    let code = if cloud.active == Some(capture.id) {
+        dictation_api::status_codes::UPLOADING
+    } else {
+        dictation_api::status_codes::QUEUED
+    };
     if let Some(destination) = cloud
         .jobs
         .get(&capture.id)
         .and_then(|j| j.destination.as_ref())
     {
-        destination.processing();
+        destination.processing_with(code);
     }
 }
 
@@ -475,6 +480,9 @@ fn empty_cloud(cloud: &mut cloud::Queue<destination::Session>, id: u64, out: &Ou
         // A local attempt already in flight may still find words. Keep its
         // captured route until that attempt also returns an empty result.
         if !job.local_running {
+            if let Some(destination) = job.destination.take() {
+                destination.cancel_with(Some(dictation_api::ended_codes::NO_SPEECH), None);
+            }
             cloud.cancel(id);
         }
         out.send(&Event::CloudEmpty { id });
@@ -494,7 +502,7 @@ fn retain_cloud_event(cloud: &mut cloud::Queue<destination::Session>, id: u64, e
         Event::Done { timing, .. } => {
             cloud.end(id, timing.clone());
             if let Some(destination) = cloud.jobs.get(&id).and_then(|j| j.destination.as_ref()) {
-                destination.processing();
+                destination.processing_with(dictation_api::status_codes::UPLOADING);
             }
         }
         _ => {}
@@ -550,7 +558,15 @@ fn transcribe(
     (dictation, destination): (asr::Dictation, destination::Session),
     commands: &mpsc::Sender<Option<Command>>,
 ) {
-    destination.processing();
+    if dictation.is_loaded() {
+        destination.processing_with(dictation_api::status_codes::TRANSCRIBING);
+    } else {
+        destination.processing_with(dictation_api::status_codes::MODEL_LOADING);
+        let status = destination.status_handle();
+        dictation.on_loaded(move || {
+            status.processing_with(dictation_api::status_codes::TRANSCRIBING);
+        });
+    }
     let commands = commands.clone();
     std::thread::spawn(move || {
         let id = destination.id;
@@ -570,15 +586,6 @@ fn deliver_transcript(
     result.map(|text| {
         let delivery = deliver(&text);
         (text, delivery)
-    })
-}
-
-/// The broker, exclusively, chooses a destination. Late replies from an older
-/// session are ignored by serve when another dictation owns the bubble.
-fn begin_destination(commands: &mpsc::Sender<Option<Command>>) -> destination::Session {
-    let commands = commands.clone();
-    destination::Session::begin(move |id, icon| {
-        let _ = commands.send(Some(Command::Destination { id, icon }));
     })
 }
 
@@ -880,6 +887,26 @@ fn serve(
         Backend::Wispr
     });
     let internal = cmd_tx.clone();
+    let broker = {
+        let broker_tx = cmd_tx.clone();
+        destination::BrokerClient::start(move |event| {
+            let cmd = match event {
+                destination::BrokerEvent::Destination { id, icon } => {
+                    Command::Destination { id, icon }
+                }
+                destination::BrokerEvent::StartSession(start) => {
+                    Command::BrokerStartSession(start)
+                }
+                destination::BrokerEvent::EndRequested { id, request_id } => {
+                    Command::BrokerEndRequested { id, request_id }
+                }
+                destination::BrokerEvent::SessionEnded { id, code, message } => {
+                    Command::BrokerSessionEnded { id, code, message }
+                }
+            };
+            let _ = broker_tx.send(Some(cmd));
+        })
+    };
 
     // Our own dictation shortcut (--hotkey). A hold records from the moment
     // it goes down, for whichever backend it turns out to be for; Wispr
@@ -983,6 +1010,7 @@ fn serve(
     // The bar's notice is a cancelled local dictation's, not Wispr's.
     let mut local_notice: Option<LocalNotice> = None;
     let mut shown_destination = None;
+    let mut pending_session: Option<destination::Session> = None;
     let mut cloud = cloud::Queue::<destination::Session>::default();
     let mut cloud_capture: Option<CloudCapture> = None;
     let mut upstream_busy = false;
@@ -1067,8 +1095,22 @@ fn serve(
                     };
                     match started {
                         Ok(r) => {
-                            let destination = begin_destination(&internal);
+                            let destination = broker.begin();
                             let id = destination.id;
+                            if let Some(active_id) = cloud.active {
+                                if let Some(job) = cloud
+                                    .jobs
+                                    .get_mut(&active_id)
+                                    .filter(|j| j.local_empty && !j.claimed)
+                                {
+                                    if let Some(dest) = job.destination.take() {
+                                        dest.cancel_with(
+                                            Some(dictation_api::ended_codes::NO_SPEECH),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
                             cloud.available();
                             shown_destination = Some(id);
                             let _ = pill_tx.send(PillCommand::Destination(None));
@@ -1204,6 +1246,26 @@ fn serve(
                 }
             }
             Ok(Some(Command::Silence { value })) => {
+                if let Some(r) = recording.as_ref() {
+                    if let Some(destination) = cloud
+                        .id_for(r.uuid())
+                        .and_then(|id| cloud.jobs.get(&id))
+                        .and_then(|job| job.destination.as_ref())
+                    {
+                        destination.status(dictation_api::ProviderStatus {
+                            phase: dictation_api::SessionPhase::Capturing,
+                            state: if value {
+                                dictation_api::status_states::DEGRADED
+                            } else {
+                                dictation_api::status_states::OK
+                            }
+                            .into(),
+                            code: value.then(|| dictation_api::status_codes::MIC_SILENT.into()),
+                            retry_after_ms: None,
+                            message: None,
+                        });
+                    }
+                }
                 if ctl.wispr_owns_bar() && cloud_capture.is_none() && local.is_none() {
                     let _ = pill_tx.send(PillCommand::Silence(value));
                 }
@@ -1301,10 +1363,13 @@ fn serve(
                     _ => control::Input::BarClick(action),
                 });
             }
-            Ok(Some(Command::Dictate { backend: wanted })) => {
+            Ok(Some(Command::Dictate {
+                backend: wanted,
+                hands_free,
+            })) => {
                 pending.push_back(control::Input::Start {
                     backend: wanted.unwrap_or(backend),
-                    hands_free: false,
+                    hands_free,
                 });
             }
             Ok(Some(Command::DictateEnd)) => pending.push_back(control::Input::End),
@@ -1320,6 +1385,90 @@ fn serve(
                     let _ = pill_tx.send(PillCommand::Destination(icon));
                 }
             }
+            Ok(Some(Command::BrokerStartSession(incoming))) => {
+                if !ctl.can_start()
+                    || local.is_some()
+                    || cloud_capture.is_some()
+                    || recording.is_some()
+                {
+                    incoming.reject("already recording");
+                } else if backend == Backend::Local && asr.is_none() {
+                    incoming.reject("no local model");
+                } else {
+                    match incoming.accept() {
+                        Ok(session) => {
+                            pending_session = Some(session);
+                            pending.push_back(control::Input::Start {
+                                backend,
+                                hands_free: true,
+                            });
+                        }
+                        Err(error) => {
+                            log(format!("broker start_result failed: {error}"));
+                        }
+                    }
+                }
+            }
+            Ok(Some(Command::BrokerEndRequested { id, request_id })) => {
+                let active_id = local
+                    .as_ref()
+                    .map(|l| l.destination.id)
+                    .or_else(|| cloud_capture.as_ref().map(|c| c.id))
+                    .or_else(|| recording.as_ref().and_then(|r| cloud.id_for(r.uuid())));
+                if active_id != Some(id) {
+                    // Capture already ended on our side (status(processing) or
+                    // cancel is already queued) or belongs to another session.
+                    continue;
+                }
+                match ctl.capture_mode() {
+                    control::CaptureMode::PttHeld => {
+                        let _ = broker.resolve_end(
+                            id,
+                            request_id,
+                            false,
+                            Some(dictation_api::end_reject_codes::USER_CONTINUING),
+                            Some("Push-to-talk key is still held"),
+                        );
+                    }
+                    control::CaptureMode::HandsFree => {
+                        // RFC §7.4: stop capture ONLY if resolve_end(accepted: true) succeeds.
+                        match broker.resolve_end(id, request_id, true, None, None) {
+                            Ok(()) => {
+                                pending.push_back(control::Input::RemoteEnd);
+                            }
+                            Err(error) => {
+                                log(format!("broker resolve_end rejected: {error}"));
+                            }
+                        }
+                    }
+                    control::CaptureMode::None => {
+                        let _ = broker.resolve_end(
+                            id,
+                            request_id,
+                            false,
+                            Some(dictation_api::end_reject_codes::BUSY),
+                            Some("No active capture"),
+                        );
+                    }
+                }
+            }
+            Ok(Some(Command::BrokerSessionEnded { id, code, message })) => {
+                log(format!(
+                    "broker ended session {id} ({code}){}",
+                    message
+                        .as_deref()
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default()
+                ));
+                let active_id = local
+                    .as_ref()
+                    .map(|l| l.destination.id)
+                    .or_else(|| cloud_capture.as_ref().map(|c| c.id))
+                    .or_else(|| recording.as_ref().and_then(|r| cloud.id_for(r.uuid())));
+                if active_id == Some(id) {
+                    pending.push_back(control::Input::RemoteCancel);
+                }
+            }
             Ok(Some(Command::CloudTranscript {
                 request,
                 uuid,
@@ -1327,8 +1476,9 @@ fn serve(
                 submit,
             })) => {
                 let managed = cloud.id_for(&uuid);
-                if text.trim().is_empty() || cloud.handled(&uuid) {
-                    if text.trim().is_empty() && !cloud.handled(&uuid) {
+                let empty_without_submit = text.trim().is_empty() && !submit;
+                if empty_without_submit || cloud.handled(&uuid) {
+                    if empty_without_submit && !cloud.handled(&uuid) {
                         if let Some(id) = managed {
                             empty_cloud(&mut cloud, id, out);
                         }
@@ -1397,20 +1547,59 @@ fn serve(
                 id,
                 attempt,
                 retry_after_ms,
+                reason,
             })) => {
                 if id.is_some() && cloud.active != id {
                     continue;
                 }
                 if let Some(job) = cloud.active.and_then(|id| cloud.jobs.get_mut(&id)) {
-                    job.retry_status = match value.as_str() {
-                        "retryWaiting" => Some(bar::RetryStatus::Waiting {
-                            attempt,
-                            at: Instant::now() + Duration::from_millis(retry_after_ms.min(30000)),
-                        }),
-                        "retrying" => Some(bar::RetryStatus::Running { attempt }),
-                        "idle" if attempt > 0 => Some(bar::RetryStatus::Finished { attempt }),
-                        _ => job.retry_status.take(),
+                    let retry_code = match reason.as_deref() {
+                        Some("offline") => dictation_api::status_codes::OFFLINE,
+                        _ => dictation_api::status_codes::NETWORK_ERROR,
                     };
+                    match value.as_str() {
+                        "retryWaiting" => {
+                            let ms = retry_after_ms.min(30_000);
+                            job.retry_status = Some(bar::RetryStatus::Waiting {
+                                attempt,
+                                at: Instant::now() + Duration::from_millis(ms),
+                            });
+                            if let Some(destination) = job.destination.as_ref() {
+                                destination.status(dictation_api::ProviderStatus {
+                                    phase: dictation_api::SessionPhase::Processing,
+                                    state: dictation_api::status_states::RETRYING.into(),
+                                    code: Some(retry_code.into()),
+                                    retry_after_ms: Some(ms as u32),
+                                    message: Some(
+                                        if retry_code == dictation_api::status_codes::OFFLINE {
+                                            "Offline; retrying upload"
+                                        } else {
+                                            "Network error; retrying upload"
+                                        }
+                                        .into(),
+                                    ),
+                                });
+                            }
+                        }
+                        "retrying" => {
+                            job.retry_status = Some(bar::RetryStatus::Running { attempt });
+                            if let Some(destination) = job.destination.as_ref() {
+                                destination.status(dictation_api::ProviderStatus {
+                                    phase: dictation_api::SessionPhase::Processing,
+                                    state: dictation_api::status_states::RETRYING.into(),
+                                    code: Some(retry_code.into()),
+                                    retry_after_ms: None,
+                                    message: Some("Retrying upload".into()),
+                                });
+                            }
+                        }
+                        "idle" if attempt > 0 => {
+                            job.retry_status = Some(bar::RetryStatus::Finished { attempt });
+                        }
+                        _ => {
+                            job.retry_status = None;
+                        }
+                    }
                 }
                 if matches!(value.as_str(), "idle" | "dismissed" | "empty") {
                     upstream_busy = false;
@@ -1439,6 +1628,17 @@ fn serve(
                             }
                         }
                     }
+                    if let Some(active_id) = cloud.active {
+                        if let Some(job) = cloud
+                            .jobs
+                            .get_mut(&active_id)
+                            .filter(|j| j.local_empty && !j.claimed)
+                        {
+                            if let Some(dest) = job.destination.take() {
+                                dest.cancel_with(Some(dictation_api::ended_codes::NO_SPEECH), None);
+                            }
+                        }
+                    }
                     cloud.available();
                 }
             }
@@ -1453,6 +1653,20 @@ fn serve(
                         job.local_running = true;
                         let mut dictation = asr.start();
                         dictation.feed(&job.audio);
+                        if let Some(destination) = job.destination.as_ref() {
+                            if dictation.is_loaded() {
+                                destination
+                                    .processing_with(dictation_api::status_codes::TRANSCRIBING);
+                            } else {
+                                destination
+                                    .processing_with(dictation_api::status_codes::MODEL_LOADING);
+                                let status = destination.status_handle();
+                                dictation.on_loaded(move || {
+                                    status
+                                        .processing_with(dictation_api::status_codes::TRANSCRIBING);
+                                });
+                            }
+                        }
                         let commands = internal.clone();
                         std::thread::spawn(move || {
                             let result = dictation.finish();
@@ -1531,17 +1745,17 @@ fn serve(
         if let Some(capture) = cloud_capture.as_mut() {
             match capture.recording.poll_pcm(Duration::ZERO) {
                 Ok(pcm) => {
-                    let level = capture.level.level(recorder::volume_db(&pcm));
                     if !pcm.is_empty() {
+                        let level = capture.level.level(recorder::volume_db(&pcm));
                         cloud.feed(capture.id, &pcm);
                         let _ = pill_tx.send(PillCommand::Level(level));
-                    }
-                    if let Some(destination) = cloud
-                        .jobs
-                        .get(&capture.id)
-                        .and_then(|j| j.destination.as_ref())
-                    {
-                        destination.level(level);
+                        if let Some(destination) = cloud
+                            .jobs
+                            .get(&capture.id)
+                            .and_then(|j| j.destination.as_ref())
+                        {
+                            destination.level(level);
+                        }
                     }
                 }
                 Err(error) => {
@@ -1580,6 +1794,7 @@ fn serve(
                 out,
                 pill_tx,
                 asr: asr.as_ref(),
+                broker: &broker,
                 internal: &internal,
                 relist: &relist,
                 shortcut: shortcut.as_ref(),
@@ -1591,6 +1806,7 @@ fn serve(
                 local: &mut local,
                 local_notice: &mut local_notice,
                 shown_destination: &mut shown_destination,
+                pending_session: &mut pending_session,
                 cloud: &mut cloud,
                 cloud_capture: &mut cloud_capture,
                 local_processing: &mut local_processing,
@@ -1605,7 +1821,22 @@ fn serve(
                 slot_pressed = None;
             } else if at.elapsed() >= accept_for {
                 slot_pressed = None;
-                if cloud.unanswered().is_some() {
+                if let Some(unanswered_id) = cloud.unanswered() {
+                    if let Some(destination) = cloud
+                        .jobs
+                        .get(&unanswered_id)
+                        .and_then(|j| j.destination.as_ref())
+                    {
+                        destination.status(dictation_api::ProviderStatus {
+                            phase: dictation_api::SessionPhase::Processing,
+                            state: dictation_api::status_states::DEGRADED.into(),
+                            code: Some(dictation_api::status_codes::SERVICE_UNAVAILABLE.into()),
+                            retry_after_ms: None,
+                            message: Some(
+                                "Wispr did not accept dictation; waiting for local retry".into(),
+                            ),
+                        });
+                    }
                     log(format!(
                         "Wispr did not take job {id} within {:.1} s; it waits for the local model",
                         accept_for.as_secs_f64()
@@ -1634,6 +1865,11 @@ fn serve(
         if let Some(id) = (!upstream_busy).then(|| cloud.next()).flatten() {
             upstream_busy = true;
             slot_pressed = Some((id, Instant::now()));
+            if let Some(job) = cloud.jobs.get(&id).filter(|j| j.timing.is_some()) {
+                if let Some(destination) = job.destination.as_ref() {
+                    destination.processing_with(dictation_api::status_codes::UPLOADING);
+                }
+            }
             out.send(&Event::CloudStart { id });
             out.send(&Event::WisprKey {
                 action: "ptt".into(),
@@ -1716,6 +1952,14 @@ fn serve(
                 }
                 Progress::Failed(e) => {
                     if let Some(id) = cloud.id_for(r.uuid()) {
+                        if let Some(destination) =
+                            cloud.jobs.get_mut(&id).and_then(|j| j.destination.take())
+                        {
+                            destination.cancel_with(
+                                Some(dictation_api::ended_codes::ERROR),
+                                Some("microphone failed".into()),
+                            );
+                        }
                         cloud.cancel(id);
                         cloud.available();
                     }
@@ -1765,6 +2009,7 @@ struct Effects<'a> {
     out: &'a Out,
     pill_tx: &'a mpsc::Sender<PillCommand>,
     asr: Option<&'a asr::Asr>,
+    broker: &'a destination::BrokerClient,
     internal: &'a mpsc::Sender<Option<Command>>,
     relist: &'a mpsc::Sender<()>,
     shortcut: Option<&'a hotkey::Control>,
@@ -1776,12 +2021,14 @@ struct Effects<'a> {
     local: &'a mut Option<Local>,
     local_notice: &'a mut Option<LocalNotice>,
     shown_destination: &'a mut Option<u64>,
+    pending_session: &'a mut Option<destination::Session>,
     cloud: &'a mut cloud::Queue<destination::Session>,
     cloud_capture: &'a mut Option<CloudCapture>,
     local_processing: &'a mut std::collections::BTreeMap<u64, Option<Arc<icon::Icon>>>,
 }
 
 fn start_cloud(e: &mut Effects, hands_free: bool) -> Option<control::Input> {
+    let pending_dest = e.pending_session.take();
     let started = match e.early.take() {
         Some((r, _)) => Ok(r),
         None => {
@@ -1791,9 +2038,13 @@ fn start_cloud(e: &mut Effects, hands_free: bool) -> Option<control::Input> {
     };
     match started {
         Ok(recording) => {
-            let destination = begin_destination(e.internal);
+            let destination = pending_dest.unwrap_or_else(|| e.broker.begin());
             let id = destination.id;
+            let icon = destination.icon();
             e.cloud.add(id, destination);
+            if let Some(job) = e.cloud.jobs.get_mut(&id) {
+                job.icon = icon.clone();
+            }
             *e.shown_destination = Some(id);
             *e.cloud_capture = Some(CloudCapture {
                 recording,
@@ -1802,7 +2053,7 @@ fn start_cloud(e: &mut Effects, hands_free: bool) -> Option<control::Input> {
                 level: bar::LevelScale::new(),
                 since: Instant::now(),
             });
-            let _ = e.pill_tx.send(PillCommand::Destination(None));
+            let _ = e.pill_tx.send(PillCommand::Destination(icon));
             let _ = e.pill_tx.send(PillCommand::Status("initializing".into()));
             let _ = e.pill_tx.send(PillCommand::Status("listening".into()));
             if hands_free {
@@ -1811,6 +2062,12 @@ fn start_cloud(e: &mut Effects, hands_free: bool) -> Option<control::Input> {
             let _ = e.pill_tx.send(PillCommand::Mic(true));
         }
         Err(error) => {
+            if let Some(dest) = pending_dest {
+                dest.cancel_with(
+                    Some(dictation_api::ended_codes::ERROR),
+                    Some(error.clone()),
+                );
+            }
             e.out.send(&Event::TranscriptFailed { error });
             return Some(control::Input::Cancel);
         }
@@ -1843,7 +2100,14 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
             }
         }
         Action::StartLocal { hands_free } => {
+            let pending_dest = e.pending_session.take();
             let Some(asr) = e.asr else {
+                if let Some(dest) = pending_dest {
+                    dest.cancel_with(
+                        Some(dictation_api::ended_codes::ERROR),
+                        Some("no local model".into()),
+                    );
+                }
                 *e.early = None;
                 return Some(control::Input::LocalFailed(
                     "no local model (--asr-config)".into(),
@@ -1859,9 +2123,10 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
             };
             match started {
                 Ok(r) => {
-                    let destination = begin_destination(e.internal);
+                    let destination = pending_dest.unwrap_or_else(|| e.broker.begin());
+                    let icon = destination.icon();
                     *e.shown_destination = Some(destination.id);
-                    let _ = e.pill_tx.send(PillCommand::Destination(None));
+                    let _ = e.pill_tx.send(PillCommand::Destination(icon));
                     *e.local = Some(Local {
                         recording: r,
                         dictation: asr.start(),
@@ -1878,7 +2143,15 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
                         play_file(e.cfg, sound, e.out);
                     }
                 }
-                Err(error) => return Some(control::Input::LocalFailed(error)),
+                Err(error) => {
+                    if let Some(dest) = pending_dest {
+                        dest.cancel_with(
+                            Some(dictation_api::ended_codes::ERROR),
+                            Some(error.clone()),
+                        );
+                    }
+                    return Some(control::Input::LocalFailed(error));
+                }
             }
         }
         Action::EndLocal => {
@@ -1911,9 +2184,19 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
                 let _ = e.relist.send(());
             }
         }
+        Action::AbortLocal => {
+            if let Some(l) = e.local.take() {
+                if *e.shown_destination == Some(l.destination.id) {
+                    *e.shown_destination = None;
+                    let _ = e.pill_tx.send(PillCommand::Destination(None));
+                }
+                drop(l);
+                let _ = e.relist.send(());
+            }
+        }
         Action::UndoLocal => match e.local_notice.as_mut().and_then(|n| n.dictation.take()) {
             Some(dictation) => {
-                let destination = begin_destination(e.internal);
+                let destination = e.broker.begin();
                 e.local_processing.insert(destination.id, None);
                 *e.shown_destination = Some(destination.id);
                 let _ = e.pill_tx.send(PillCommand::Destination(None));
@@ -1928,7 +2211,12 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
             }
         }
         Action::FailLocal(error) => {
-            *e.local = None;
+            if let Some(l) = e.local.take() {
+                l.destination.cancel_with(
+                    Some(dictation_api::ended_codes::ERROR),
+                    Some(error.clone()),
+                );
+            }
             *e.shown_destination = None;
             let _ = e.pill_tx.send(PillCommand::Destination(None));
             let _ = e.relist.send(());
@@ -1956,12 +2244,19 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
             (control::WisprKey::Popo, false) => return None,
         },
         Action::WisprClick(action) => {
-            if let Some(capture) = e.cloud_capture.as_ref() {
+            if e.cloud_capture.is_some() {
                 match action {
                     "cancel" => {
+                        let capture = e.cloud_capture.take().unwrap();
                         let id = capture.id;
-                        finish_cloud(e.cloud_capture.take().unwrap(), e.cloud, e.clock_ms);
+                        let (rest, timing) = capture.recording.finish_retained(e.clock_ms);
+                        e.cloud.feed(id, &rest);
+                        e.cloud.end(id, timing);
                         e.cloud.cancel(id);
+                        if *e.shown_destination == Some(id) {
+                            *e.shown_destination = None;
+                            let _ = e.pill_tx.send(PillCommand::Destination(None));
+                        }
                         if e.cloud.active == Some(id) {
                             e.out.send(&Event::Click {
                                 action: "cancel".into(),
@@ -1981,6 +2276,10 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
             if action == "cancel" {
                 if let Some(id) = e.cloud.active {
                     e.cloud.cancel(id);
+                    if *e.shown_destination == Some(id) {
+                        *e.shown_destination = None;
+                        let _ = e.pill_tx.send(PillCommand::Destination(None));
+                    }
                 }
             }
             if action == "start" {

@@ -22,6 +22,8 @@ pub enum Command {
         attempt: u32,
         #[serde(default, rename = "retryAfterMs")]
         retry_after_ms: u64,
+        #[serde(default)]
+        reason: Option<String>,
     },
     /// Wispr completed without text and therefore made no paste request.
     CloudEmpty {
@@ -100,6 +102,8 @@ pub enum Command {
     Dictate {
         #[serde(default)]
         backend: Option<Backend>,
+        #[serde(default, rename = "handsFree")]
+        hands_free: bool,
     },
     /// Ends it. A local one's text follows as `transcript`.
     DictateEnd,
@@ -134,6 +138,19 @@ pub enum Command {
     Destination {
         id: u64,
         icon: Option<std::sync::Arc<crate::icon::Icon>>,
+    },
+    #[serde(skip)]
+    BrokerStartSession(crate::destination::IncomingStart),
+    #[serde(skip)]
+    BrokerEndRequested {
+        id: u64,
+        request_id: u64,
+    },
+    #[serde(skip)]
+    BrokerSessionEnded {
+        id: u64,
+        code: String,
+        message: Option<String>,
     },
     /// `status:audioLevel`.
     Level {
@@ -318,8 +335,8 @@ mod tests {
     #[test]
     fn commands_parse() {
         assert_eq!(
-            parse(r#"{"op":"cloudState","value":"retryWaiting","id":12,"attempt":2,"retryAfterMs":4000}"#).unwrap(),
-            Command::CloudState { value: "retryWaiting".into(), id: Some(12), attempt: 2, retry_after_ms: 4000 }
+            parse(r#"{"op":"cloudState","value":"retryWaiting","id":12,"attempt":2,"retryAfterMs":4000,"reason":"offline"}"#).unwrap(),
+            Command::CloudState { value: "retryWaiting".into(), id: Some(12), attempt: 2, retry_after_ms: 4000, reason: Some("offline".into()) }
         );
         assert_eq!(
             parse(r#"{"op":"cloudState","value":"idle"}"#).unwrap(),
@@ -327,7 +344,8 @@ mod tests {
                 value: "idle".into(),
                 id: None,
                 attempt: 0,
-                retry_after_ms: 0
+                retry_after_ms: 0,
+                reason: None,
             }
         );
         assert_eq!(
@@ -376,12 +394,23 @@ mod tests {
     fn dictations_of_our_own_name_their_backend_or_not() {
         assert_eq!(
             parse(r#"{"op":"dictate"}"#).unwrap(),
-            Command::Dictate { backend: None }
+            Command::Dictate {
+                backend: None,
+                hands_free: false,
+            }
         );
         assert_eq!(
             parse(r#"{"op":"dictate","backend":"local"}"#).unwrap(),
             Command::Dictate {
-                backend: Some(Backend::Local)
+                backend: Some(Backend::Local),
+                hands_free: false,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"op":"dictate","backend":"local","handsFree":true}"#).unwrap(),
+            Command::Dictate {
+                backend: Some(Backend::Local),
+                hands_free: true,
             }
         );
         assert_eq!(

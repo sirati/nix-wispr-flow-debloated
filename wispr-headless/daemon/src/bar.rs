@@ -1446,8 +1446,24 @@ mod tests {
         );
     }
 
+    fn png_test_icon(width: u32, height: u32, rgba: [u8; 4]) -> crate::icon::Icon {
+        use image::ImageEncoder;
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        let b64 = dictation_api::encode_png_base64(&bytes).unwrap();
+        crate::icon::Icon::load(&b64).unwrap()
+    }
+
     fn retry_test_icon() -> std::sync::Arc<crate::icon::Icon> {
-        std::sync::Arc::new(crate::icon::Icon::load("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='18' height='18'><rect width='18' height='18' rx='4' fill='%233b82f6'/><path d='M4 5h10v2h-4v7H8V7H4z' fill='white'/></svg>").unwrap())
+        std::sync::Arc::new(png_test_icon(18, 18, [0x3b, 0x82, 0xf6, 0xff]))
     }
 
     #[test]
@@ -1784,7 +1800,7 @@ mod tests {
         let now = std::time::Instant::now();
         let measure = |_: &str, _: f64, _: bool| 0.0;
         let plain = state.frame(now, &measure, None);
-        let icon = crate::icon::Icon::load("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8'/></svg>").unwrap();
+        let icon = png_test_icon(8, 8, [0, 0, 0, 255]);
         state.apply(super::PillCommand::Destination(Some(std::sync::Arc::new(
             icon,
         ))));

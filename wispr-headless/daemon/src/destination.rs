@@ -1,265 +1,1627 @@
-//! A broker session captures its own destination. Nothing here queries focus.
-//! Each session owns one event consumer; blocking SDK calls stay off the
-//! microphone and UI threads. Audio levels are coalesced, never queued.
-use dictation_api::{AudioFeatures, AudioFrame, Event, Provider};
+//! Persistent DDP 0.1 Provider client multiplexing concurrent dictation
+//! sessions over one Broker connection. Nothing here queries desktop focus;
+//! blocking SDK calls stay off the microphone and UI threads, and audio levels
+//! are coalesced and throttled to <= 30 Hz.
+use dictation_api::{
+    ended_codes, status_states, DictationContext, Error as ApiClientError, Provider, ProviderEvent,
+    ProviderStatus, SessionPhase, Transcript, VisualizationFrame, FEATURE_CONTEXT,
+    FEATURE_END_INTENT, FEATURE_VISUALIZATION, MAX_DIAGNOSTIC_MESSAGE_BYTES,
+};
+use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub type Delivery = Result<bool, String>; // true: acknowledged by the app; false: ordinary typing
-type Completion = (String, bool, mpsc::Sender<Delivery>);
-static NEXT: AtomicU64 = AtomicU64::new(1);
+/// `Ok(true)`: acknowledged by the captured app (or no speech to deliver);
+/// `Ok(false)`: uncaptured session, ordinary OS typing/clipboard fallback allowed;
+/// `Err(msg)`: fail-closed delivery error (never fall back to global typing).
+pub type Delivery = Result<bool, String>;
 
-pub struct Session {
-    pub id: u64,
-    commands: mpsc::Sender<Completion>,
-    level: Arc<Mutex<Option<f32>>>,
-    icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
-    processing: Arc<AtomicBool>,
+static NEXT_LOCAL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Keep `Capturing` / `Processing` sessions well inside `STALL_TIMEOUT` (1 s).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Bound outbound `visualization` frames strictly below `MAX_VISUALIZATION_HZ` (30 Hz).
+const MIN_VISUALIZATION_INTERVAL: Duration = Duration::from_millis(34);
+
+/// Safety deadline for `Delivering` (> `OFFER_TIMEOUT` 5 s + `DELIVERY_TIMEOUT` 10 s).
+const DELIVERY_SAFETY_TIMEOUT: Duration = Duration::from_secs(18);
+
+const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
+const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(2);
+
+fn provider_features() -> Vec<String> {
+    vec![
+        FEATURE_VISUALIZATION.into(),
+        FEATURE_END_INTENT.into(),
+        FEATURE_CONTEXT.into(),
+    ]
 }
 
-impl Session {
-    pub fn begin(
-        destination: impl FnOnce(u64, Option<Arc<crate::icon::Icon>>) + Send + 'static,
-    ) -> Self {
-        Self::connect(None, destination)
-    }
-
-    fn connect(
-        endpoint: Option<PathBuf>,
-        destination: impl FnOnce(u64, Option<Arc<crate::icon::Icon>>) + Send + 'static,
-    ) -> Self {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        let level = Arc::new(Mutex::new(None));
-        let levels = level.clone();
-        let icon = Arc::new(Mutex::new(None));
-        let resolved_icon = icon.clone();
-        let processing = Arc::new(AtomicBool::new(false));
-        let process_state = processing.clone();
-        std::thread::spawn(move || {
-            let provider = match Provider::connect("Wispr Flow", endpoint.as_deref()) {
-                Ok(provider) => provider,
-                Err(_) => {
-                    // No broker connection, so no app could have accepted a session.
-                    destination(id, None);
-                    fallback(&rx);
-                    return;
-                }
-            };
-            let mut completion = None;
-            let outcome = run(
-                &provider,
-                &rx,
-                &levels,
-                &mut completion,
-                &process_state,
-                id,
-                move |id, icon| {
-                    *resolved_icon.lock().unwrap() = icon.clone();
-                    destination(id, icon);
-                },
-            );
-            // Close explicitly, including on timeouts, to release the captured target.
-            let _ = provider.connection().close();
-            if let Err(error) = outcome {
-                if let Some((_, _, reply)) = completion.or_else(|| rx.recv().ok()) {
-                    let _ = reply.send(Err(error));
-                }
+fn sanitize_diag(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            let b = c as u32;
+            if b <= 0x1F || b == 0x7F {
+                ' '
+            } else {
+                c
             }
-        });
-        Self {
-            id,
-            commands: tx,
-            level,
-            icon,
-            processing,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "error".into();
+    }
+    let mut s = trimmed.to_string();
+    if s.len() > MAX_DIAGNOSTIC_MESSAGE_BYTES {
+        let mut cut = MAX_DIAGNOSTIC_MESSAGE_BYTES;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    s
+}
+
+/// Inbound Broker events delivered to the daemon's main loop.
+pub enum BrokerEvent {
+    Destination {
+        id: u64,
+        icon: Option<Arc<crate::icon::Icon>>,
+    },
+    StartSession(IncomingStart),
+    EndRequested {
+        id: u64,
+        request_id: u64,
+    },
+    SessionEnded {
+        id: u64,
+        code: String,
+        message: Option<String>,
+    },
+}
+
+#[derive(Default)]
+struct LevelSlot {
+    value: Mutex<Option<f64>>,
+    notified: AtomicBool,
+}
+
+impl LevelSlot {
+    fn set(&self, level: f64, local_id: u64, tx: &mpsc::Sender<WorkerMsg>) {
+        *self.value.lock().unwrap() = Some(level);
+        if !self.notified.swap(true, Ordering::AcqRel) {
+            let _ = tx.send(WorkerMsg::LevelReady(local_id));
         }
     }
 
+    fn take(&self) -> Option<f64> {
+        self.notified.store(false, Ordering::Release);
+        self.value.lock().unwrap().take()
+    }
+}
+
+struct ManagerInner {
+    tx: mpsc::Sender<WorkerMsg>,
+}
+
+impl Drop for ManagerInner {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+    }
+}
+
+/// Handle to a pending Broker `start_session` awaiting `start_result`.
+pub struct IncomingStart {
+    pub id: u64,
+    pub captured: bool,
+    inner: Arc<ManagerInner>,
+    level: Arc<LevelSlot>,
+    icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
+    context: Arc<Mutex<Option<DictationContext>>>,
+    resolved: bool,
+}
+
+impl fmt::Debug for IncomingStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IncomingStart")
+            .field("id", &self.id)
+            .field("captured", &self.captured)
+            .finish()
+    }
+}
+
+impl PartialEq for IncomingStart {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.captured == other.captured
+    }
+}
+
+impl IncomingStart {
+    /// Reply `start_result(accepted: true)` to the Broker and obtain the active
+    /// `Session` handle. Only start microphone capture if this returns `Ok`.
+    pub fn accept(mut self) -> Result<Session, String> {
+        self.resolved = true;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.inner
+            .tx
+            .send(WorkerMsg::StartResult {
+                local_id: self.id,
+                accepted: true,
+                message: None,
+                reply: Some(reply_tx),
+            })
+            .map_err(|_| "dictation broker worker stopped".to_string())?;
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err("dictation broker worker stopped".into()))?;
+        Ok(Session {
+            id: self.id,
+            inner: Arc::clone(&self.inner),
+            level: Arc::clone(&self.level),
+            icon: Arc::clone(&self.icon),
+            context: Arc::clone(&self.context),
+            finished: false,
+        })
+    }
+
+    /// Reply `start_result(accepted: false, message)` to the Broker.
+    pub fn reject(mut self, message: impl Into<String>) {
+        self.resolved = true;
+        let _ = self.inner.tx.send(WorkerMsg::StartResult {
+            local_id: self.id,
+            accepted: false,
+            message: Some(message.into()),
+            reply: None,
+        });
+    }
+}
+
+impl Drop for IncomingStart {
+    fn drop(&mut self) {
+        if !self.resolved {
+            let _ = self.inner.tx.send(WorkerMsg::StartResult {
+                local_id: self.id,
+                accepted: false,
+                message: Some("provider busy".into()),
+                reply: None,
+            });
+        }
+    }
+}
+
+/// Lightweight handle for emitting `ProviderStatus` updates from background
+/// transcription threads without retaining ownership of the `Session`.
+#[derive(Clone)]
+pub struct StatusHandle {
+    local_id: u64,
+    tx: mpsc::Sender<WorkerMsg>,
+}
+
+impl StatusHandle {
+    pub fn status(&self, status: ProviderStatus) {
+        let _ = self.tx.send(WorkerMsg::Status {
+            local_id: self.local_id,
+            status,
+        });
+    }
+
+    pub fn processing_with(&self, code: &str) {
+        self.status(ProviderStatus {
+            phase: SessionPhase::Processing,
+            state: status_states::OK.into(),
+            code: Some(code.into()),
+            retry_after_ms: None,
+            message: None,
+        });
+    }
+}
+
+/// Persistent DDP 0.1 Provider client shared across all dictations.
+#[derive(Clone)]
+pub struct BrokerClient {
+    inner: Arc<ManagerInner>,
+}
+
+impl BrokerClient {
+    pub fn start(on_event: impl Fn(BrokerEvent) + Send + 'static) -> Self {
+        Self::start_with(
+            None,
+            DEFAULT_RECONNECT_INITIAL,
+            DEFAULT_RECONNECT_MAX,
+            on_event,
+        )
+    }
+
+    fn start_with(
+        endpoint: Option<PathBuf>,
+        backoff_initial: Duration,
+        backoff_max: Duration,
+        on_event: impl Fn(BrokerEvent) + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let inner = Arc::new(ManagerInner { tx: tx.clone() });
+        let weak_inner = Arc::downgrade(&inner);
+        let worker_tx = tx;
+        std::thread::Builder::new()
+            .name("dictation-broker-worker".into())
+            .spawn(move || {
+                let mut worker = Worker::new(
+                    endpoint,
+                    backoff_initial,
+                    backoff_max,
+                    worker_tx,
+                    weak_inner,
+                    Box::new(on_event),
+                );
+                worker.run(rx);
+            })
+            .expect("spawn dictation broker worker");
+        Self { inner }
+    }
+
+    /// Initiate a new Provider-triggered dictation session (`begin`).
+    /// Never blocks the microphone or UI thread.
+    pub fn begin(&self) -> Session {
+        let id = NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed);
+        let level = Arc::new(LevelSlot::default());
+        let icon = Arc::new(Mutex::new(None));
+        let context = Arc::new(Mutex::new(None));
+        let _ = self.inner.tx.send(WorkerMsg::Begin {
+            local_id: id,
+            level: Arc::clone(&level),
+            icon: Arc::clone(&icon),
+            context: Arc::clone(&context),
+        });
+        Session {
+            id,
+            inner: Arc::clone(&self.inner),
+            level,
+            icon,
+            context,
+            finished: false,
+        }
+    }
+
+    /// Answer a Consumer `end_requested` via `resolve_end` and return the
+    /// Broker's reply. Callers MUST stop capture on `accepted: true` only when
+    /// this returns `Ok(())` (RFC §7.4).
+    pub fn resolve_end(
+        &self,
+        id: u64,
+        request_id: u64,
+        accepted: bool,
+        code: Option<&str>,
+        message: Option<&str>,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.inner
+            .tx
+            .send(WorkerMsg::ResolveEnd {
+                local_id: id,
+                request_id,
+                accepted,
+                code: code.map(String::from),
+                message: message.map(String::from),
+                reply: reply_tx,
+            })
+            .map_err(|_| "dictation broker worker stopped".to_string())?;
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err("dictation broker worker stopped".into()))
+    }
+}
+
+/// Handle to one dictation session managed by the persistent `BrokerClient`.
+/// Dropping without calling `complete` or `cancel_with` cancels the session.
+pub struct Session {
+    pub id: u64,
+    inner: Arc<ManagerInner>,
+    level: Arc<LevelSlot>,
+    icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
+    context: Arc<Mutex<Option<DictationContext>>>,
+    finished: bool,
+}
+
+impl Session {
     pub fn level(&self, level: f64) {
-        *self.level.lock().unwrap() = Some(crate::bar::normalize_level(level) as f32);
+        let normalized = crate::bar::normalize_level(level);
+        self.level.set(normalized, self.id, &self.inner.tx);
     }
 
     pub fn icon(&self) -> Option<Arc<crate::icon::Icon>> {
         self.icon.lock().unwrap().clone()
     }
 
-    /// Capture ended. The worker sends this after Ready, preserving event
-    /// order even for a very short recording or a delayed offer response.
-    pub fn processing(&self) {
-        self.processing.store(true, Ordering::Release);
+    #[allow(dead_code)]
+    pub fn context(&self) -> Option<DictationContext> {
+        self.context.lock().unwrap().clone()
     }
 
-    /// Consumes the captured session. Dropping without completing cancels it,
-    /// including after an expired Undo notice or an ASR failure.
-    pub fn complete(self, text: &str, submit: bool) -> Delivery {
-        if text.trim().is_empty() {
-            // Dropping the sender cancels the captured broker session. There
-            // is no transcript to acknowledge, type, submit, or recover.
+    pub fn status(&self, status: ProviderStatus) {
+        let _ = self.inner.tx.send(WorkerMsg::Status {
+            local_id: self.id,
+            status,
+        });
+    }
+
+    pub fn processing_with(&self, code: &str) {
+        self.status(ProviderStatus {
+            phase: SessionPhase::Processing,
+            state: status_states::OK.into(),
+            code: Some(code.into()),
+            retry_after_ms: None,
+            message: None,
+        });
+    }
+
+    pub fn status_handle(&self) -> StatusHandle {
+        StatusHandle {
+            local_id: self.id,
+            tx: self.inner.tx.clone(),
+        }
+    }
+
+    /// Cancel this session explicitly with an optional DDP `ended.code` and
+    /// diagnostic message.
+    pub fn cancel_with(mut self, code: Option<&str>, message: Option<String>) {
+        self.finished = true;
+        let _ = self.inner.tx.send(WorkerMsg::Cancel {
+            local_id: self.id,
+            code: code.map(String::from),
+            message,
+        });
+    }
+
+    /// Consumes the session and delivers the final transcript.
+    ///
+    /// Per RFC §5.4.4:
+    /// - Empty text with `submit == true` is valid and sent via `complete`.
+    /// - Empty text with `submit == false` cancels with `code: "no_speech"`.
+    pub fn complete(mut self, text: &str, submit: bool) -> Delivery {
+        self.finished = true;
+        if text.trim().is_empty() && !submit {
+            let _ = self.inner.tx.send(WorkerMsg::Cancel {
+                local_id: self.id,
+                code: Some(ended_codes::NO_SPEECH.into()),
+                message: None,
+            });
             return Ok(true);
         }
-        let (tx, rx) = mpsc::channel();
-        self.commands
-            .send((text.into(), submit, tx))
+        let final_text = if text.trim().is_empty() {
+            String::new()
+        } else {
+            text.to_string()
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.inner
+            .tx
+            .send(WorkerMsg::Complete {
+                local_id: self.id,
+                transcript: Transcript {
+                    text: final_text,
+                    submit,
+                },
+                reply: reply_tx,
+            })
             .map_err(|_| "dictation broker worker stopped".to_string())?;
-        rx.recv()
+        reply_rx
+            .recv()
             .unwrap_or_else(|_| Err("dictation broker worker stopped".into()))
     }
 }
 
-fn fallback(rx: &mpsc::Receiver<Completion>) {
-    if let Ok((_, _, reply)) = rx.recv() {
-        let _ = reply.send(Ok(false));
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.inner.tx.send(WorkerMsg::Cancel {
+                local_id: self.id,
+                code: None,
+                message: None,
+            });
+        }
     }
 }
 
-fn run(
-    provider: &Provider,
-    commands: &mpsc::Receiver<Completion>,
-    levels: &Mutex<Option<f32>>,
-    completion: &mut Option<Completion>,
-    processing: &AtomicBool,
-    id: u64,
-    destination: impl FnOnce(u64, Option<Arc<crate::icon::Icon>>),
-) -> Result<(), String> {
-    let session = provider
-        .begin(AudioFeatures {
-            level: true,
-            spectrum: false,
-        })
-        .map_err(|e| e.to_string())?;
-    let ready_by = Instant::now() + Duration::from_secs(7);
-    let (application, audio) = loop {
-        if Instant::now() >= ready_by {
-            return Err("dictation broker did not resolve the destination".into());
+enum WorkerMsg {
+    Begin {
+        local_id: u64,
+        level: Arc<LevelSlot>,
+        icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
+        context: Arc<Mutex<Option<DictationContext>>>,
+    },
+    StartResult {
+        local_id: u64,
+        accepted: bool,
+        message: Option<String>,
+        reply: Option<mpsc::Sender<Result<(), String>>>,
+    },
+    LevelReady(u64),
+    Status {
+        local_id: u64,
+        status: ProviderStatus,
+    },
+    ResolveEnd {
+        local_id: u64,
+        request_id: u64,
+        accepted: bool,
+        code: Option<String>,
+        message: Option<String>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Complete {
+        local_id: u64,
+        transcript: Transcript,
+        reply: mpsc::Sender<Delivery>,
+    },
+    Cancel {
+        local_id: u64,
+        code: Option<String>,
+        message: Option<String>,
+    },
+    Inbound {
+        conn_gen: u64,
+        event: ProviderEvent,
+    },
+    TransportClosed {
+        conn_gen: u64,
+        error: String,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedPhase {
+    Starting,
+    Capturing,
+    Processing,
+    Delivering,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutingState {
+    Uncaptured,
+    OfferPending,
+    Captured,
+}
+
+struct ManagedSession {
+    broker_id: Option<String>,
+    phase: ManagedPhase,
+    routing: RoutingState,
+    active_features: Vec<String>,
+    level: Arc<LevelSlot>,
+    icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
+    context: Arc<Mutex<Option<DictationContext>>>,
+    last_activity: Instant,
+    last_viz: Option<Instant>,
+    pending_level: Option<f64>,
+    delivery_reply: Option<mpsc::Sender<Delivery>>,
+    delivery_deadline: Option<Instant>,
+    failed_closed_error: Option<String>,
+}
+
+impl ManagedSession {
+    fn has_feature(&self, feature: &str) -> bool {
+        self.active_features.iter().any(|f| f == feature)
+    }
+
+    fn needs_heartbeat(&self) -> bool {
+        self.broker_id.is_some()
+            && matches!(self.phase, ManagedPhase::Capturing | ManagedPhase::Processing)
+    }
+}
+
+struct Worker {
+    endpoint: Option<PathBuf>,
+    backoff_initial: Duration,
+    backoff_max: Duration,
+    backoff: Duration,
+    reconnect_at: Option<Instant>,
+    provider: Option<Provider>,
+    conn_gen: u64,
+    tx: mpsc::Sender<WorkerMsg>,
+    weak_inner: std::sync::Weak<ManagerInner>,
+    on_event: Box<dyn Fn(BrokerEvent) + Send>,
+    sessions: HashMap<u64, ManagedSession>,
+    by_broker_id: HashMap<String, u64>,
+}
+
+impl Worker {
+    fn new(
+        endpoint: Option<PathBuf>,
+        backoff_initial: Duration,
+        backoff_max: Duration,
+        tx: mpsc::Sender<WorkerMsg>,
+        weak_inner: std::sync::Weak<ManagerInner>,
+        on_event: Box<dyn Fn(BrokerEvent) + Send>,
+    ) -> Self {
+        Self {
+            endpoint,
+            backoff_initial,
+            backoff_max,
+            backoff: backoff_initial,
+            reconnect_at: None,
+            provider: None,
+            conn_gen: 0,
+            tx,
+            weak_inner,
+            on_event,
+            sessions: HashMap::new(),
+            by_broker_id: HashMap::new(),
         }
-        match provider
-            .next_event(Duration::from_millis(20))
-            .map_err(|e| e.to_string())?
-        {
-            Some(Event::Ready {
-                session: s,
-                application,
-                audio,
-            }) if s == session => break (application, audio),
-            Some(Event::Cancelled { reason, .. } | Event::Disconnected { reason }) => {
-                return Err(reason)
+    }
+
+    fn try_connect(&mut self) -> bool {
+        if self.provider.is_some() {
+            return true;
+        }
+        match Provider::connect(
+            "Wispr Flow",
+            provider_features(),
+            self.endpoint.as_deref(),
+        ) {
+            Ok(provider) => {
+                self.conn_gen = self.conn_gen.wrapping_add(1);
+                let conn_gen = self.conn_gen;
+                let pump_provider = provider.clone();
+                let pump_tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("dictation-broker-events".into())
+                    .spawn(move || loop {
+                        match pump_provider.next_event(Duration::from_secs(60)) {
+                            Ok(Some(event)) => {
+                                if pump_tx
+                                    .send(WorkerMsg::Inbound { conn_gen, event })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                let _ = pump_tx.send(WorkerMsg::TransportClosed {
+                                    conn_gen,
+                                    error: err.to_string(),
+                                });
+                                break;
+                            }
+                        }
+                    });
+                self.provider = Some(provider);
+                self.backoff = self.backoff_initial;
+                self.reconnect_at = None;
+                true
             }
-            _ => {}
-        }
-        if completion.is_none() {
-            match commands.try_recv() {
-                Ok(command) => *completion = Some(command),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let _ = provider.cancel(&session);
-                    return Ok(());
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
+            Err(_) => {
+                self.reconnect_at = Some(Instant::now() + self.backoff);
+                self.backoff = (self.backoff * 2).min(self.backoff_max);
+                false
             }
         }
-    };
-    let routed = application.is_some();
-    let icon = application
-        .and_then(|app| app.icon)
-        .and_then(|icon| crate::icon::Icon::load(&icon).ok())
-        .map(Arc::new);
-    destination(id, icon);
-    if !routed {
-        let _ = provider.connection().close();
-        if let Some((_, _, reply)) = completion.take() {
-            let _ = reply.send(Ok(false));
+    }
+
+    fn handle_disconnect(&mut self, reason: &str) {
+        if let Some(provider) = self.provider.take() {
+            let _ = provider.close();
+        }
+        // Advance conn_gen so any buffered events from the old pump are ignored.
+        self.conn_gen = self.conn_gen.wrapping_add(1);
+        self.by_broker_id.clear();
+
+        let err_msg = if reason.is_empty() {
+            "dictation broker disconnected".to_string()
         } else {
-            fallback(commands);
-        }
-        return Ok(());
-    }
-    let mut delivered = None;
-    let mut last_processing = None;
-    loop {
-        if delivered.is_none()
-            && processing.load(Ordering::Acquire)
-            && last_processing.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(60))
-        {
-            provider.processing(&session).map_err(|e| e.to_string())?;
-            last_processing = Some(Instant::now());
-        }
-        match completion
-            .take()
-            .map(Ok)
-            .unwrap_or_else(|| commands.try_recv())
-        {
-            Ok((text, submit, reply)) => {
-                if let Err(error) = provider.complete(&session, &text, submit) {
-                    let _ = reply.send(Err(error.to_string()));
-                    return Ok(());
-                }
-                delivered = Some((reply, Instant::now() + Duration::from_secs(12)));
-            }
-            Err(mpsc::TryRecvError::Disconnected) if delivered.is_none() => {
-                let _ = provider.cancel(&session);
-                return Ok(());
-            }
-            _ => {}
-        }
-        if delivered.is_none() && last_processing.is_none() {
-            let level = levels.lock().unwrap().take();
-            if let Some(level) = level.filter(|_| audio.level) {
-                provider
-                    .audio(
-                        &session,
-                        AudioFrame {
-                            level: audio.level.then_some(level),
-                            spectrum: None,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        let event = provider
-            .next_event(Duration::from_millis(20))
-            .map_err(|e| e.to_string());
-        let terminal = match event {
-            Ok(Some(Event::Finished {
-                session: s,
-                applied,
-                error,
-            })) if s == session => Some(if applied {
-                Ok(true)
-            } else {
-                Err(error.unwrap_or_else(|| "application did not apply dictation".into()))
-            }),
-            Ok(Some(Event::Cancelled { reason, .. } | Event::Disconnected { reason })) => {
-                Some(Err(reason))
-            }
-            Err(error) => Some(Err(error)),
-            _ if delivered
-                .as_ref()
-                .is_some_and(|(_, until)| Instant::now() >= *until) =>
-            {
-                Some(Err("dictation delivery acknowledgement timed out".into()))
-            }
-            _ => None,
+            format!("dictation broker disconnected: {reason}")
         };
-        if let Some(result) = terminal {
-            if let Some((reply, _)) = delivered.take() {
-                let _ = reply.send(result);
-                return Ok(());
+        let mut to_remove = Vec::new();
+        for (&local_id, session) in &mut self.sessions {
+            if session.broker_id.take().is_none() {
+                continue;
             }
-            return result.map(|_| ());
+            let was_starting = session.phase == ManagedPhase::Starting;
+            session.phase = ManagedPhase::Done;
+            session.pending_level = None;
+            session.delivery_deadline = None;
+            if was_starting {
+                to_remove.push(local_id);
+                continue;
+            }
+            if session.routing != RoutingState::Uncaptured {
+                session.failed_closed_error = Some(err_msg.clone());
+                if let Some(reply) = session.delivery_reply.take() {
+                    let _ = reply.send(Err(err_msg.clone()));
+                    to_remove.push(local_id);
+                }
+            } else if let Some(reply) = session.delivery_reply.take() {
+                let _ = reply.send(Ok(false));
+                to_remove.push(local_id);
+            }
+        }
+        for local_id in to_remove {
+            self.sessions.remove(&local_id);
+        }
+        if self.reconnect_at.is_none() {
+            self.backoff = self.backoff_initial;
+            self.reconnect_at = Some(Instant::now() + self.backoff_initial);
+        }
+    }
+
+    fn run(&mut self, rx: mpsc::Receiver<WorkerMsg>) {
+        self.try_connect();
+
+        loop {
+            self.tick();
+            let msg = match self.next_deadline() {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(wait) {
+                        Ok(msg) => Some(msg),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match rx.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => break,
+                },
+            };
+
+            if let Some(msg) = msg {
+                if matches!(msg, WorkerMsg::Shutdown) {
+                    break;
+                }
+                self.handle_msg(msg);
+                // Drain any immediately queued messages before sleeping/ticking.
+                while let Ok(next) = rx.try_recv() {
+                    if matches!(next, WorkerMsg::Shutdown) {
+                        self.shutdown();
+                        return;
+                    }
+                    self.handle_msg(next);
+                }
+            }
+        }
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(provider) = self.provider.take() {
+            let _ = provider.close();
+        }
+        for (_, mut session) in self.sessions.drain() {
+            if let Some(reply) = session.delivery_reply.take() {
+                let _ = reply.send(Err("dictation broker worker stopped".into()));
+            }
+        }
+        self.by_broker_id.clear();
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+
+        if self.provider.is_none() {
+            if let Some(at) = self.reconnect_at {
+                consider(at);
+            }
+        }
+
+        for session in self.sessions.values() {
+            if session.needs_heartbeat() {
+                consider(session.last_activity + HEARTBEAT_INTERVAL);
+            }
+            if session.broker_id.is_some()
+                && session.phase == ManagedPhase::Capturing
+                && session.has_feature(FEATURE_VISUALIZATION)
+                && session.pending_level.is_some()
+            {
+                let due = match session.last_viz {
+                    Some(last) => last + MIN_VISUALIZATION_INTERVAL,
+                    None => Instant::now(),
+                };
+                consider(due);
+            }
+            if session.phase == ManagedPhase::Delivering {
+                if let Some(deadline) = session.delivery_deadline {
+                    consider(deadline);
+                }
+            }
+        }
+        earliest
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+
+        if self.provider.is_none()
+            && self.reconnect_at.is_some_and(|at| now >= at)
+        {
+            self.try_connect();
+        }
+
+        // Flush throttled visualization frames and per-session heartbeats.
+        if self.provider.is_some() {
+            let local_ids: Vec<u64> = self.sessions.keys().copied().collect();
+            for local_id in local_ids {
+                if self.provider.is_none() {
+                    break;
+                }
+                self.tick_session(local_id, now);
+            }
+        }
+
+        // Check delivery safety timeouts.
+        let mut timed_out = Vec::new();
+        for (&local_id, session) in &self.sessions {
+            if session.phase == ManagedPhase::Delivering
+                && session.delivery_deadline.is_some_and(|d| now >= d)
+            {
+                timed_out.push(local_id);
+            }
+        }
+        for local_id in timed_out {
+            if let Some(mut session) = self.sessions.remove(&local_id) {
+                if let Some(broker_id) = session.broker_id.take() {
+                    self.by_broker_id.remove(&broker_id);
+                }
+                if let Some(reply) = session.delivery_reply.take() {
+                    let result = if session.routing == RoutingState::Uncaptured {
+                        Ok(false)
+                    } else {
+                        Err("dictation delivery acknowledgement timed out".into())
+                    };
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    }
+
+    fn tick_session(&mut self, local_id: u64, now: Instant) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+
+        // 1. Throttled visualization during Capturing when active.
+        let viz_to_send = {
+            let Some(session) = self.sessions.get_mut(&local_id) else {
+                return;
+            };
+            if session.phase == ManagedPhase::Capturing && session.broker_id.is_some() {
+                if session.pending_level.is_none() && session.level.notified.load(Ordering::Acquire)
+                {
+                    session.pending_level = session.level.take();
+                }
+                if session.has_feature(FEATURE_VISUALIZATION) {
+                    if let Some(level) = session.pending_level {
+                        if session
+                            .last_viz
+                            .is_none_or(|t| now.saturating_duration_since(t) >= MIN_VISUALIZATION_INTERVAL)
+                        {
+                            session.pending_level = None;
+                            session.last_viz = Some(now);
+                            session.broker_id.clone().map(|sid| (sid, level))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    session.pending_level = None;
+                    None
+                }
+            } else {
+                session.pending_level = None;
+                None
+            }
+        };
+
+        if let Some((broker_id, level)) = viz_to_send {
+            let res = provider.visualization(
+                &broker_id,
+                VisualizationFrame { level, bands: None },
+            );
+            match res {
+                Ok(()) => {
+                    if let Some(s) = self.sessions.get_mut(&local_id) {
+                        s.last_activity = Instant::now();
+                    }
+                }
+                Err(ApiClientError::Broker(err)) => {
+                    self.handle_session_api_error(local_id, &broker_id, &err);
+                    return;
+                }
+                Err(err) => {
+                    self.handle_disconnect(&err.to_string());
+                    return;
+                }
+            }
+        }
+
+        // 2. Per-session heartbeat every 500 ms during Capturing / Processing.
+        let heartbeat_sid = {
+            let Some(session) = self.sessions.get(&local_id) else {
+                return;
+            };
+            if session.needs_heartbeat()
+                && Instant::now().saturating_duration_since(session.last_activity)
+                    >= HEARTBEAT_INTERVAL
+            {
+                session.broker_id.clone()
+            } else {
+                None
+            }
+        };
+
+        if let Some(broker_id) = heartbeat_sid {
+            match provider.heartbeat(&broker_id) {
+                Ok(()) => {
+                    if let Some(s) = self.sessions.get_mut(&local_id) {
+                        s.last_activity = Instant::now();
+                    }
+                }
+                Err(ApiClientError::Broker(err)) => {
+                    self.handle_session_api_error(local_id, &broker_id, &err);
+                }
+                Err(err) => {
+                    self.handle_disconnect(&err.to_string());
+                }
+            }
+        }
+    }
+
+    fn handle_session_api_error(
+        &mut self,
+        local_id: u64,
+        broker_id: &str,
+        err: &dictation_api::ApiError,
+    ) {
+        if err.code == dictation_api::error_codes::UNKNOWN_SESSION {
+            self.by_broker_id.remove(broker_id);
+            if let Some(session) = self.sessions.get_mut(&local_id) {
+                session.broker_id = None;
+                session.phase = ManagedPhase::Done;
+                session.pending_level = None;
+                if session.routing != RoutingState::Uncaptured
+                    && session.failed_closed_error.is_none()
+                {
+                    session.failed_closed_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    fn handle_msg(&mut self, msg: WorkerMsg) {
+        match msg {
+            WorkerMsg::Begin {
+                local_id,
+                level,
+                icon,
+                context,
+            } => self.on_begin(local_id, level, icon, context),
+            WorkerMsg::StartResult {
+                local_id,
+                accepted,
+                message,
+                reply,
+            } => self.on_start_result(local_id, accepted, message, reply),
+            WorkerMsg::LevelReady(local_id) => {
+                if let Some(session) = self.sessions.get_mut(&local_id) {
+                    if session.phase == ManagedPhase::Capturing
+                        && session.has_feature(FEATURE_VISUALIZATION)
+                    {
+                        if let Some(v) = session.level.take() {
+                            session.pending_level = Some(v);
+                        }
+                    } else {
+                        let _ = session.level.take();
+                        session.pending_level = None;
+                    }
+                }
+            }
+            WorkerMsg::Status { local_id, status } => self.on_status(local_id, status),
+            WorkerMsg::ResolveEnd {
+                local_id,
+                request_id,
+                accepted,
+                code,
+                message,
+                reply,
+            } => self.on_resolve_end(local_id, request_id, accepted, code, message, reply),
+            WorkerMsg::Complete {
+                local_id,
+                transcript,
+                reply,
+            } => self.on_complete(local_id, transcript, reply),
+            WorkerMsg::Cancel {
+                local_id,
+                code,
+                message,
+            } => self.on_cancel(local_id, code, message),
+            WorkerMsg::Inbound { conn_gen, event } => {
+                if conn_gen == self.conn_gen && self.provider.is_some() {
+                    self.on_provider_event(event);
+                }
+            }
+            WorkerMsg::TransportClosed { conn_gen, error } => {
+                if conn_gen == self.conn_gen && self.provider.is_some() {
+                    self.handle_disconnect(&error);
+                }
+            }
+            WorkerMsg::Shutdown => {}
+        }
+    }
+
+    fn on_begin(
+        &mut self,
+        local_id: u64,
+        level: Arc<LevelSlot>,
+        icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
+        context: Arc<Mutex<Option<DictationContext>>>,
+    ) {
+        if self.provider.is_none() {
+            self.try_connect();
+        }
+        let mut begin_result = self.provider.as_ref().map(|p| p.begin());
+
+        // If the persistent socket went stale right before begin, reconnect once and retry.
+        if let Some(Err(ref err)) = begin_result {
+            if !matches!(err, ApiClientError::Broker(_)) {
+                let is_timeout = matches!(err, ApiClientError::Timeout);
+                self.handle_disconnect(&err.to_string());
+                if is_timeout {
+                    // Uncertain whether the broker created & offered the session before timeout.
+                    self.sessions.insert(
+                        local_id,
+                        ManagedSession {
+                            broker_id: None,
+                            phase: ManagedPhase::Done,
+                            routing: RoutingState::OfferPending,
+                            active_features: Vec::new(),
+                            level,
+                            icon,
+                            context,
+                            last_activity: Instant::now(),
+                            last_viz: None,
+                            pending_level: None,
+                            delivery_reply: None,
+                            delivery_deadline: None,
+                            failed_closed_error: Some("dictation broker request timed out".into()),
+                        },
+                    );
+                    (self.on_event)(BrokerEvent::Destination {
+                        id: local_id,
+                        icon: None,
+                    });
+                    return;
+                }
+                if self.try_connect() {
+                    begin_result = self.provider.as_ref().map(|p| p.begin());
+                } else {
+                    begin_result = None;
+                }
+            }
+        }
+
+        match begin_result {
+            Some(Ok(broker_id)) => {
+                self.by_broker_id.insert(broker_id.clone(), local_id);
+                self.sessions.insert(
+                    local_id,
+                    ManagedSession {
+                        broker_id: Some(broker_id),
+                        phase: ManagedPhase::Capturing,
+                        routing: RoutingState::OfferPending,
+                        active_features: Vec::new(),
+                        level,
+                        icon,
+                        context,
+                        last_activity: Instant::now(),
+                        last_viz: None,
+                        pending_level: None,
+                        delivery_reply: None,
+                        delivery_deadline: None,
+                        failed_closed_error: None,
+                    },
+                );
+            }
+            Some(Err(ApiClientError::Broker(_))) | None => {
+                // Broker absent or rejected `begin`: no Consumer could have captured it.
+                self.sessions.insert(
+                    local_id,
+                    ManagedSession {
+                        broker_id: None,
+                        phase: ManagedPhase::Done,
+                        routing: RoutingState::Uncaptured,
+                        active_features: Vec::new(),
+                        level,
+                        icon,
+                        context,
+                        last_activity: Instant::now(),
+                        last_viz: None,
+                        pending_level: None,
+                        delivery_reply: None,
+                        delivery_deadline: None,
+                        failed_closed_error: None,
+                    },
+                );
+                (self.on_event)(BrokerEvent::Destination {
+                    id: local_id,
+                    icon: None,
+                });
+            }
+            Some(Err(err)) => {
+                self.handle_disconnect(&err.to_string());
+                self.sessions.insert(
+                    local_id,
+                    ManagedSession {
+                        broker_id: None,
+                        phase: ManagedPhase::Done,
+                        routing: RoutingState::Uncaptured,
+                        active_features: Vec::new(),
+                        level,
+                        icon,
+                        context,
+                        last_activity: Instant::now(),
+                        last_viz: None,
+                        pending_level: None,
+                        delivery_reply: None,
+                        delivery_deadline: None,
+                        failed_closed_error: None,
+                    },
+                );
+                (self.on_event)(BrokerEvent::Destination {
+                    id: local_id,
+                    icon: None,
+                });
+            }
+        }
+    }
+
+    fn on_start_result(
+        &mut self,
+        local_id: u64,
+        accepted: bool,
+        message: Option<String>,
+        reply: Option<mpsc::Sender<Result<(), String>>>,
+    ) {
+        let res = (|| {
+            let Some(provider) = self.provider.clone() else {
+                return Err("dictation broker disconnected".to_string());
+            };
+            let Some(session) = self.sessions.get_mut(&local_id) else {
+                return Err("session already ended".to_string());
+            };
+            let Some(broker_id) = session.broker_id.clone() else {
+                return Err("session already ended".to_string());
+            };
+            if session.phase != ManagedPhase::Starting {
+                return Err("session is not in starting phase".to_string());
+            }
+            let msg = if accepted {
+                None
+            } else {
+                message.map(|m| sanitize_diag(&m))
+            };
+            match provider.start_result(&broker_id, accepted, msg) {
+                Ok(()) => {
+                    if accepted {
+                        session.phase = ManagedPhase::Capturing;
+                        session.last_activity = Instant::now();
+                    } else {
+                        self.by_broker_id.remove(&broker_id);
+                        self.sessions.remove(&local_id);
+                    }
+                    Ok(())
+                }
+                Err(ApiClientError::Broker(err)) => {
+                    self.by_broker_id.remove(&broker_id);
+                    self.sessions.remove(&local_id);
+                    Err(err.to_string())
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.handle_disconnect(&msg);
+                    Err(msg)
+                }
+            }
+        })();
+        if let Some(reply) = reply {
+            let _ = reply.send(res);
+        }
+    }
+
+    fn on_status(&mut self, local_id: u64, mut status: ProviderStatus) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        let action = {
+            let Some(session) = self.sessions.get_mut(&local_id) else {
+                return;
+            };
+            let Some(broker_id) = session.broker_id.clone() else {
+                return;
+            };
+            if !matches!(session.phase, ManagedPhase::Capturing | ManagedPhase::Processing) {
+                return;
+            }
+            // RFC §5.4.3: phase never transitions backward from processing to capturing.
+            if session.phase == ManagedPhase::Processing
+                && status.phase == SessionPhase::Capturing
+            {
+                return;
+            }
+            // RFC §7.4: once capture ends on a confirmed uncaptured session,
+            // cancel it cleanly rather than heartbeating or transmitting text.
+            if status.phase == SessionPhase::Processing
+                && session.routing == RoutingState::Uncaptured
+            {
+                session.broker_id = None;
+                session.phase = ManagedPhase::Done;
+                session.pending_level = None;
+                self.by_broker_id.remove(&broker_id);
+                Some((broker_id, true))
+            } else {
+                if status.phase == SessionPhase::Processing {
+                    session.phase = ManagedPhase::Processing;
+                    session.pending_level = None;
+                }
+                Some((broker_id, false))
+            }
+        };
+
+        let Some((broker_id, cancel_uncaptured)) = action else {
+            return;
+        };
+        if cancel_uncaptured {
+            let _ = provider.cancel(&broker_id, None, None);
+            return;
+        }
+        status.message = status.message.map(|m| sanitize_diag(&m));
+        match provider.status(&broker_id, status) {
+            Ok(()) => {
+                if let Some(s) = self.sessions.get_mut(&local_id) {
+                    s.last_activity = Instant::now();
+                }
+            }
+            Err(ApiClientError::Broker(err)) => {
+                self.handle_session_api_error(local_id, &broker_id, &err);
+            }
+            Err(err) => {
+                self.handle_disconnect(&err.to_string());
+            }
+        }
+    }
+
+    fn on_resolve_end(
+        &mut self,
+        local_id: u64,
+        request_id: u64,
+        accepted: bool,
+        code: Option<String>,
+        message: Option<String>,
+        reply: mpsc::Sender<Result<(), String>>,
+    ) {
+        let res = (|| {
+            let Some(provider) = self.provider.clone() else {
+                return Err("dictation broker disconnected".to_string());
+            };
+            let Some(session) = self.sessions.get_mut(&local_id) else {
+                return Err("unknown session".to_string());
+            };
+            let Some(broker_id) = session.broker_id.clone() else {
+                return Err("session has no active broker binding".to_string());
+            };
+            if session.phase != ManagedPhase::Capturing {
+                return Err("session is not capturing".to_string());
+            }
+            let sanitized_msg = if accepted {
+                None
+            } else {
+                message.map(|m| sanitize_diag(&m))
+            };
+            let reject_code = if accepted { None } else { code };
+            match provider.resolve_end(&broker_id, request_id, accepted, reject_code, sanitized_msg)
+            {
+                Ok(()) => {
+                    session.last_activity = Instant::now();
+                    if accepted {
+                        session.phase = ManagedPhase::Processing;
+                        session.pending_level = None;
+                    }
+                    Ok(())
+                }
+                Err(ApiClientError::Broker(err)) => Err(err.to_string()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.handle_disconnect(&msg);
+                    Err(msg)
+                }
+            }
+        })();
+        let _ = reply.send(res);
+    }
+
+    fn on_complete(
+        &mut self,
+        local_id: u64,
+        transcript: Transcript,
+        reply: mpsc::Sender<Delivery>,
+    ) {
+        let Some(session) = self.sessions.get_mut(&local_id) else {
+            let _ = reply.send(Err("unknown dictation session".into()));
+            return;
+        };
+
+        if let Some(err) = session.failed_closed_error.take() {
+            self.sessions.remove(&local_id);
+            let _ = reply.send(Err(err));
+            return;
+        }
+
+        if session.routing == RoutingState::Uncaptured {
+            let broker_id = session.broker_id.take();
+            let cancel_needed = matches!(
+                session.phase,
+                ManagedPhase::Capturing | ManagedPhase::Processing
+            );
+            self.sessions.remove(&local_id);
+            if let Some(broker_id) = broker_id {
+                self.by_broker_id.remove(&broker_id);
+                if cancel_needed {
+                    if let Some(provider) = self.provider.as_ref() {
+                        let _ = provider.cancel(&broker_id, None, None);
+                    }
+                }
+            }
+            let _ = reply.send(Ok(false));
+            return;
+        }
+
+        let Some(provider) = self.provider.clone() else {
+            self.sessions.remove(&local_id);
+            let _ = reply.send(Err("dictation broker disconnected".into()));
+            return;
+        };
+        let Some(broker_id) = session.broker_id.clone() else {
+            self.sessions.remove(&local_id);
+            let _ = reply.send(Err("dictation session already terminated".into()));
+            return;
+        };
+
+        match provider.complete(&broker_id, transcript) {
+            Ok(()) => {
+                if let Some(session) = self.sessions.get_mut(&local_id) {
+                    session.phase = ManagedPhase::Delivering;
+                    session.pending_level = None;
+                    session.delivery_reply = Some(reply);
+                    session.delivery_deadline = Some(Instant::now() + DELIVERY_SAFETY_TIMEOUT);
+                }
+            }
+            Err(ApiClientError::Broker(err)) => {
+                self.by_broker_id.remove(&broker_id);
+                self.sessions.remove(&local_id);
+                let _ = reply.send(Err(err.to_string()));
+            }
+            Err(err) => {
+                if let Some(session) = self.sessions.get_mut(&local_id) {
+                    session.delivery_reply = Some(reply);
+                }
+                self.handle_disconnect(&err.to_string());
+            }
+        }
+    }
+
+    fn on_cancel(&mut self, local_id: u64, code: Option<String>, message: Option<String>) {
+        let Some(session) = self.sessions.remove(&local_id) else {
+            return;
+        };
+        let Some(broker_id) = session.broker_id else {
+            return;
+        };
+        self.by_broker_id.remove(&broker_id);
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        let sanitized_msg = message.map(|m| sanitize_diag(&m));
+        match session.phase {
+            ManagedPhase::Starting => {
+                let _ = provider.start_result(
+                    &broker_id,
+                    false,
+                    sanitized_msg.or_else(|| Some("cancelled".into())),
+                );
+            }
+            ManagedPhase::Capturing | ManagedPhase::Processing => {
+                if let Err(err) = provider.cancel(&broker_id, code, sanitized_msg) {
+                    if !matches!(err, ApiClientError::Broker(_)) {
+                        self.handle_disconnect(&err.to_string());
+                    }
+                }
+            }
+            ManagedPhase::Delivering | ManagedPhase::Done => {}
+        }
+    }
+
+    fn on_provider_event(&mut self, event: ProviderEvent) {
+        match event {
+            ProviderEvent::StartSession {
+                session: broker_id,
+                captured,
+                target,
+                context,
+                features,
+            } => {
+                let Some(inner) = self.weak_inner.upgrade() else {
+                    if let Some(provider) = self.provider.as_ref() {
+                        let _ = provider.start_result(
+                            &broker_id,
+                            false,
+                            Some("provider shutting down".into()),
+                        );
+                    }
+                    return;
+                };
+                let local_id = NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed);
+                let decoded_icon = target
+                    .as_ref()
+                    .and_then(|app| app.icon_png.as_deref())
+                    .and_then(|png| crate::icon::Icon::load(png).ok())
+                    .map(Arc::new);
+                let active_features = if captured { features } else { Vec::new() };
+                let initial_context = if captured
+                    && active_features.iter().any(|f| f == FEATURE_CONTEXT)
+                {
+                    context
+                } else {
+                    None
+                };
+                let level = Arc::new(LevelSlot::default());
+                let icon = Arc::new(Mutex::new(decoded_icon));
+                let context_shared = Arc::new(Mutex::new(initial_context));
+                self.by_broker_id.insert(broker_id.clone(), local_id);
+                self.sessions.insert(
+                    local_id,
+                    ManagedSession {
+                        broker_id: Some(broker_id),
+                        phase: ManagedPhase::Starting,
+                        routing: if captured {
+                            RoutingState::Captured
+                        } else {
+                            RoutingState::OfferPending
+                        },
+                        active_features,
+                        level: Arc::clone(&level),
+                        icon: Arc::clone(&icon),
+                        context: Arc::clone(&context_shared),
+                        last_activity: Instant::now(),
+                        last_viz: None,
+                        pending_level: None,
+                        delivery_reply: None,
+                        delivery_deadline: None,
+                        failed_closed_error: None,
+                    },
+                );
+                (self.on_event)(BrokerEvent::StartSession(IncomingStart {
+                    id: local_id,
+                    captured,
+                    inner,
+                    level,
+                    icon,
+                    context: context_shared,
+                    resolved: false,
+                }));
+            }
+            ProviderEvent::TargetUpdated {
+                session: broker_id,
+                captured,
+                target,
+                context,
+                features,
+            } => {
+                let Some(&local_id) = self.by_broker_id.get(&broker_id) else {
+                    return;
+                };
+                let decoded_icon = if captured {
+                    target
+                        .as_ref()
+                        .and_then(|app| app.icon_png.as_deref())
+                        .and_then(|png| crate::icon::Icon::load(png).ok())
+                        .map(Arc::new)
+                } else {
+                    None
+                };
+                let cancel_uncaptured_processing = {
+                    let Some(session) = self.sessions.get_mut(&local_id) else {
+                        return;
+                    };
+                    if captured {
+                        session.routing = RoutingState::Captured;
+                        session.active_features = features;
+                        let new_ctx = if session.has_feature(FEATURE_CONTEXT) {
+                            context
+                        } else {
+                            None
+                        };
+                        *session.context.lock().unwrap() = new_ctx;
+                        *session.icon.lock().unwrap() = decoded_icon.clone();
+                        false
+                    } else {
+                        session.routing = RoutingState::Uncaptured;
+                        session.active_features.clear();
+                        session.pending_level = None;
+                        *session.context.lock().unwrap() = None;
+                        *session.icon.lock().unwrap() = None;
+                        if session.phase == ManagedPhase::Processing {
+                            session.broker_id = None;
+                            session.phase = ManagedPhase::Done;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if cancel_uncaptured_processing {
+                    self.by_broker_id.remove(&broker_id);
+                    if let Some(provider) = self.provider.as_ref() {
+                        let _ = provider.cancel(&broker_id, None, None);
+                    }
+                }
+                (self.on_event)(BrokerEvent::Destination {
+                    id: local_id,
+                    icon: decoded_icon,
+                });
+            }
+            ProviderEvent::Context {
+                session: broker_id,
+                context,
+            } => {
+                if let Some(&local_id) = self.by_broker_id.get(&broker_id) {
+                    if let Some(session) = self.sessions.get(&local_id) {
+                        *session.context.lock().unwrap() = context;
+                    }
+                }
+            }
+            ProviderEvent::EndRequested {
+                session: broker_id,
+                request_id,
+            } => {
+                if let Some(&local_id) = self.by_broker_id.get(&broker_id) {
+                    if self
+                        .sessions
+                        .get(&local_id)
+                        .is_some_and(|s| s.phase == ManagedPhase::Capturing)
+                    {
+                        (self.on_event)(BrokerEvent::EndRequested {
+                            id: local_id,
+                            request_id,
+                        });
+                    }
+                }
+            }
+            ProviderEvent::Finished {
+                session: broker_id,
+                applied,
+                message,
+            } => {
+                let Some(local_id) = self.by_broker_id.remove(&broker_id) else {
+                    return;
+                };
+                if let Some(mut session) = self.sessions.remove(&local_id) {
+                    let result = if applied {
+                        Ok(true)
+                    } else if session.routing == RoutingState::Captured {
+                        Err(message
+                            .unwrap_or_else(|| "application did not apply dictation".into()))
+                    } else {
+                        Ok(false)
+                    };
+                    if let Some(reply) = session.delivery_reply.take() {
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+            ProviderEvent::Ended {
+                session: broker_id,
+                code,
+                message,
+            } => {
+                let Some(local_id) = self.by_broker_id.remove(&broker_id) else {
+                    return;
+                };
+                let notify_abort = {
+                    let Some(session) = self.sessions.get_mut(&local_id) else {
+                        return;
+                    };
+                    let was_capturing = session.phase == ManagedPhase::Capturing;
+                    let was_starting = session.phase == ManagedPhase::Starting;
+                    session.broker_id = None;
+                    session.phase = ManagedPhase::Done;
+                    session.pending_level = None;
+                    session.delivery_deadline = None;
+                    let err_msg = message
+                        .clone()
+                        .unwrap_or_else(|| format!("dictation session ended ({code})"));
+                    if let Some(reply) = session.delivery_reply.take() {
+                        let result = if session.routing == RoutingState::Uncaptured {
+                            Ok(false)
+                        } else {
+                            Err(err_msg)
+                        };
+                        let _ = reply.send(result);
+                        self.sessions.remove(&local_id);
+                        return;
+                    }
+                    if was_starting {
+                        self.sessions.remove(&local_id);
+                        return;
+                    }
+                    if session.routing != RoutingState::Uncaptured {
+                        session.failed_closed_error = Some(err_msg);
+                    }
+                    was_capturing
+                        && matches!(
+                            code.as_str(),
+                            ended_codes::USER_CANCELLED
+                                | ended_codes::CONSUMER_DISCONNECTED
+                                | ended_codes::TIMEOUT
+                        )
+                };
+                if notify_abort {
+                    (self.on_event)(BrokerEvent::SessionEnded {
+                        id: local_id,
+                        code,
+                        message,
+                    });
+                }
+            }
+            ProviderEvent::Disconnected { code, message } => {
+                let reason = message.unwrap_or(code);
+                self.handle_disconnect(&reason);
+            }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use dictation_api::{
-        Application, Command, Endpoint, Hello, Message, Reply, Request, PROTOCOL_VERSION,
+    use dictation_api::wire::{
+        encode_error, encode_event, encode_ok, parse_raw_command, read_frame,
     };
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::{TcpListener, TcpStream};
+    use dictation_api::{
+        status_codes, ApiError, ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply,
+        ProviderRequest, Transport, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    };
+    use image::ImageEncoder;
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn test_icon_png(rgba: [u8; 4]) -> String {
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        dictation_api::encode_png_base64(&bytes).unwrap()
+    }
 
     #[derive(Clone, Copy)]
     enum Scenario {
@@ -271,26 +1633,30 @@ mod tests {
         CancelledOffer,
         PendingOffer,
         SlowOffer,
-        SlowAudio,
+        SlowViz,
     }
 
-    struct Broker {
+    struct MockBroker {
         _home: tempfile::TempDir,
         endpoint: PathBuf,
-        requests: mpsc::Receiver<Request>,
+        requests: mpsc::Receiver<ProviderRequest>,
         worker: Option<std::thread::JoinHandle<()>>,
     }
-    impl Broker {
+
+    impl MockBroker {
         fn new(scenario: Scenario) -> Self {
             let home = tempfile::tempdir().unwrap();
+            let sock = home.path().join("provider.sock");
             let endpoint = home.path().join("endpoint.json");
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = UnixListener::bind(&sock).unwrap();
             std::fs::write(
                 &endpoint,
                 serde_json::to_vec(&Endpoint {
-                    version: PROTOCOL_VERSION,
-                    address: listener.local_addr().unwrap(),
-                    token: "private-test".into(),
+                    major: PROTOCOL_MAJOR,
+                    minor: PROTOCOL_MINOR,
+                    transport: Transport::Unix,
+                    consumer: None,
+                    provider: Some(sock.to_string_lossy().into_owned()),
                 })
                 .unwrap(),
             )
@@ -299,53 +1665,58 @@ mod tests {
             let worker = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let hello: Hello = serde_json::from_str(&line).unwrap();
-                assert_eq!(hello.token, "private-test");
+                let mut counter = 0u64;
                 loop {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap() == 0 {
-                        return;
-                    }
-                    let command: Command = serde_json::from_str(&line).unwrap();
-                    tx.send(command.request.clone()).unwrap();
-                    if matches!(scenario, Scenario::SlowAudio)
-                        && matches!(command.request, Request::Audio { .. })
+                    let frame = match read_frame(&mut reader) {
+                        Ok(Some(f)) => f,
+                        _ => return,
+                    };
+                    let cmd = parse_raw_command(&frame).unwrap();
+                    let req = cmd.parse_provider_request().unwrap();
+                    let _ = tx.send(req.clone());
+                    if matches!(scenario, Scenario::SlowViz)
+                        && matches!(req, ProviderRequest::Visualization { .. })
                     {
                         std::thread::sleep(Duration::from_millis(200));
                     }
-                    let reply = match &command.request {
-                        Request::RegisterProvider { .. } => Reply::Registered {
-                            connection: "provider".into(),
-                        },
-                        Request::Begin { audio } => {
-                            assert_eq!(
-                                *audio,
-                                AudioFeatures {
-                                    level: true,
-                                    spectrum: false
-                                }
+                    match req {
+                        ProviderRequest::Hello {
+                            major,
+                            minor,
+                            features,
+                            ..
+                        } => {
+                            assert_eq!(major, PROTOCOL_MAJOR);
+                            assert_eq!(minor, PROTOCOL_MINOR);
+                            write_all(
+                                &mut stream,
+                                &encode_ok(
+                                    cmd.id,
+                                    &HelloReply {
+                                        major: PROTOCOL_MAJOR,
+                                        minor: PROTOCOL_MINOR,
+                                        features,
+                                    },
+                                )
+                                .unwrap(),
                             );
-                            Reply::Started {
-                                session: "captured".into(),
-                            }
                         }
-                        _ => Reply::Ok,
-                    };
-                    send(
-                        &mut stream,
-                        Message::Response {
-                            id: command.id,
-                            reply: Some(reply),
-                            error: None,
-                        },
-                    );
-                    match command.request {
-                        Request::Begin { .. } => {
+                        ProviderRequest::Begin => {
+                            counter += 1;
+                            let sid = format!("s-{counter}");
+                            write_all(
+                                &mut stream,
+                                &encode_ok(
+                                    cmd.id,
+                                    &BeginReply {
+                                        session: sid.clone(),
+                                    },
+                                )
+                                .unwrap(),
+                            );
                             if matches!(scenario, Scenario::LostOffer) {
                                 return;
                             }
@@ -353,48 +1724,70 @@ mod tests {
                                 continue;
                             }
                             if matches!(scenario, Scenario::SlowOffer) {
+                                // Emit TargetUpdated only after complete arrives, or after 100 ms.
                                 std::thread::sleep(Duration::from_millis(100));
                             }
                             if matches!(scenario, Scenario::CancelledOffer) {
-                                std::thread::sleep(Duration::from_millis(100));
-                                send(
+                                std::thread::sleep(Duration::from_millis(50));
+                                write_all(
                                     &mut stream,
-                                    Message::Event {
-                                        event: Event::Cancelled {
-                                            session: "captured".into(),
-                                            reason: "offer withdrawn".into(),
-                                        },
-                                    },
+                                    &encode_event(&ProviderEvent::Ended {
+                                        session: sid,
+                                        code: ended_codes::USER_CANCELLED.into(),
+                                        message: Some("offer withdrawn".into()),
+                                    })
+                                    .unwrap(),
                                 );
                                 return;
                             }
-                            send(&mut stream, Message::Event { event: Event::Ready {
-                                session: "captured".into(),
-                                application: (!matches!(scenario, Scenario::Declined)).then(|| Application {
-                                    id: "original-field".into(), name: "Editor".into(), process_id: 42,
-                                    icon: Some("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='4' height='4'/></svg>".into()),
-                                }),
-                                audio: AudioFeatures { level: true, spectrum: false },
-                            }});
+                            let captured = !matches!(scenario, Scenario::Declined);
+                            write_all(
+                                &mut stream,
+                                &encode_event(&ProviderEvent::TargetUpdated {
+                                    session: sid,
+                                    captured,
+                                    target: captured.then(|| ApplicationInfo {
+                                        id: "org.test.editor".into(),
+                                        name: "Editor".into(),
+                                        icon_png: Some(test_icon_png([255, 0, 0, 255])),
+                                    }),
+                                    context: None,
+                                    features: if captured {
+                                        vec![
+                                            FEATURE_VISUALIZATION.into(),
+                                            FEATURE_END_INTENT.into(),
+                                            FEATURE_CONTEXT.into(),
+                                        ]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                })
+                                .unwrap(),
+                            );
                         }
-                        Request::Complete { .. } => {
+                        ProviderRequest::Complete { session, .. } => {
+                            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
                             if matches!(scenario, Scenario::Disconnect) {
                                 return;
                             }
-                            send(
+                            write_all(
                                 &mut stream,
-                                Message::Event {
-                                    event: Event::Finished {
-                                        session: "captured".into(),
-                                        applied: !matches!(scenario, Scenario::Rejected),
-                                        error: matches!(scenario, Scenario::Rejected)
-                                            .then(|| "field destroyed".into()),
-                                    },
-                                },
+                                &encode_event(&ProviderEvent::Finished {
+                                    session,
+                                    applied: !matches!(scenario, Scenario::Rejected),
+                                    message: matches!(scenario, Scenario::Rejected)
+                                        .then(|| "field destroyed".into()),
+                                })
+                                .unwrap(),
                             );
                         }
-                        Request::Cancel { .. } => return,
-                        _ => {}
+                        ProviderRequest::Cancel { .. } => {
+                            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+                            return;
+                        }
+                        _ => {
+                            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+                        }
                     }
                 }
             });
@@ -405,74 +1798,144 @@ mod tests {
                 worker: Some(worker),
             }
         }
-        fn session(&self) -> (Session, mpsc::Receiver<Option<Arc<crate::icon::Icon>>>) {
+
+        fn client(&self) -> (BrokerClient, mpsc::Receiver<BrokerEvent>) {
             let (tx, rx) = mpsc::channel();
-            let session = Session::connect(Some(self.endpoint.clone()), move |_, icon| {
-                let _ = tx.send(icon);
-            });
-            (session, rx)
+            let client = BrokerClient::start_with(
+                Some(self.endpoint.clone()),
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            );
+            (client, rx)
         }
-        fn request(&self) -> Request {
+
+        fn request(&self) -> ProviderRequest {
             self.requests.recv_timeout(Duration::from_secs(3)).unwrap()
         }
     }
-    impl Drop for Broker {
+
+    impl Drop for MockBroker {
         fn drop(&mut self) {
-            self.worker.take().unwrap().join().unwrap();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
         }
     }
-    fn send(stream: &mut TcpStream, message: Message) {
-        serde_json::to_writer(&mut *stream, &message).unwrap();
-        stream.write_all(b"\n").unwrap();
+
+    fn write_all(stream: &mut UnixStream, bytes: &[u8]) {
+        let _ = stream.write_all(bytes).and_then(|()| stream.flush());
     }
 
     #[test]
-    fn captured_session_negotiates_levels_and_acknowledges_delivery() {
-        let broker = Broker::new(Scenario::Accepted);
-        let (session, ready) = broker.session();
-        assert!(ready
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap()
-            .is_some());
-        assert!(matches!(broker.request(), Request::RegisterProvider { .. }));
-        assert!(matches!(broker.request(), Request::Begin { .. }));
+    fn captured_session_negotiates_visualization_and_acknowledges_delivery() {
+        let broker = MockBroker::new(Scenario::Accepted);
+        let (client, events) = broker.client();
+        let session = client.begin();
+        let icon = match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::Destination { icon, .. } => icon,
+            _ => panic!("expected destination event"),
+        };
+        assert!(icon.is_some());
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Hello {
+                major: 0,
+                minor: 1,
+                ..
+            }
+        ));
+        assert!(matches!(broker.request(), ProviderRequest::Begin));
         session.level(0.4);
-        assert!(
-            matches!(broker.request(), Request::Audio { session, frame } if session == "captured" && frame.level == Some(0.4) && frame.spectrum.is_none())
-        );
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Visualization { session, frame }
+                if session == "s-1" && (frame.level - 0.4).abs() < 1e-6 && frame.bands.is_none()
+        ));
         assert_eq!(session.complete("direct dictation", true), Ok(true));
-        assert!(
-            matches!(broker.request(), Request::Complete { session, transcript } if session == "captured" && transcript.text == "direct dictation" && transcript.submit)
-        );
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Complete { session, transcript }
+                if session == "s-1" && transcript.text == "direct dictation" && transcript.submit
+        ));
+        drop(client);
     }
 
     #[test]
-    fn slow_broker_audio_never_blocks_the_microphone_thread() {
-        let broker = Broker::new(Scenario::SlowAudio);
-        let (session, ready) = broker.session();
-        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    fn empty_transcript_with_submit_completes_and_without_submit_cancels_no_speech() {
+        let broker = MockBroker::new(Scenario::Accepted);
+        let (client, events) = broker.client();
+
+        // 1. Empty text with submit=true MUST call complete({ text: "", submit: true }).
+        let session = client.begin();
+        let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
+        assert!(matches!(broker.request(), ProviderRequest::Begin));
+        assert_eq!(session.complete("   ", true), Ok(true));
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Complete { session, transcript }
+                if session == "s-1" && transcript.text.is_empty() && transcript.submit
+        ));
+
+        // 2. Empty text with submit=false MUST call cancel(code: "no_speech").
+        let session2 = client.begin();
+        let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(broker.request(), ProviderRequest::Begin));
+        assert_eq!(session2.complete("  ", false), Ok(true));
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Cancel { session, code, .. }
+                if session == "s-2" && code.as_deref() == Some(ended_codes::NO_SPEECH)
+        ));
+        drop(client);
+    }
+
+    #[test]
+    fn slow_broker_visualization_never_blocks_the_microphone_thread() {
+        let broker = MockBroker::new(Scenario::SlowViz);
+        let (client, events) = broker.client();
+        let session = client.begin();
+        let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         broker.request();
         broker.request();
         session.level(0.4);
-        assert!(matches!(broker.request(), Request::Audio { .. }));
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Visualization { .. }
+        ));
         let start = Instant::now();
         session.level(0.8);
         assert!(start.elapsed() < Duration::from_millis(100));
         assert_eq!(session.complete("still recording", false), Ok(true));
+        drop(client);
     }
 
     #[test]
     fn unavailable_or_declining_broker_allows_normal_typing() {
         let home = tempfile::tempdir().unwrap();
-        let session = Session::connect(Some(home.path().join("missing.json")), |_, _| {});
+        let client = BrokerClient::start_with(
+            Some(home.path().join("missing.json")),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            |_| {},
+        );
+        let session = client.begin();
         assert_eq!(session.complete("ordinary", false), Ok(false));
-        let broker = Broker::new(Scenario::Declined);
-        let (session, ready) = broker.session();
-        assert!(ready
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap()
-            .is_none());
+        drop(client);
+
+        let broker = MockBroker::new(Scenario::Declined);
+        let (client, events) = broker.client();
+        let session = client.begin();
+        let icon = match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::Destination { icon, .. } => icon,
+            _ => panic!("expected destination event"),
+        };
+        assert!(icon.is_none());
         assert_eq!(session.complete("ordinary", false), Ok(false));
+        drop(client);
     }
 
     #[test]
@@ -483,55 +1946,323 @@ mod tests {
             Scenario::LostOffer,
             Scenario::CancelledOffer,
         ] {
-            let broker = Broker::new(scenario);
-            let (session, _) = broker.session();
+            let broker = MockBroker::new(scenario);
+            let (client, _) = broker.client();
+            let session = client.begin();
             let (done, completed) = mpsc::channel();
             std::thread::spawn(move || {
                 let _ = done.send(session.complete("keep out of other windows", false));
             });
-            assert!(completed
-                .recv_timeout(Duration::from_secs(3))
-                .expect("a failed offer must resolve even if completion arrived before Ready")
-                .is_err());
+            assert!(
+                completed
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("a failed offer must resolve even if completion arrived before target_updated")
+                    .is_err()
+            );
+            drop(client);
         }
     }
 
     #[test]
-    fn short_dictation_waits_for_offer_and_uses_that_session() {
-        let broker = Broker::new(Scenario::SlowOffer);
-        let (session, _) = broker.session();
-        assert_eq!(session.complete("short", false), Ok(true));
-    }
-
-    #[test]
-    fn processing_waits_for_ready_and_precedes_completion_without_more_audio() {
-        let broker = Broker::new(Scenario::SlowOffer);
-        let (session, _) = broker.session();
-        session.processing();
+    fn short_dictation_and_processing_preserve_order_without_more_visualization() {
+        let broker = MockBroker::new(Scenario::SlowOffer);
+        let (client, _) = broker.client();
+        let session = client.begin();
+        session.processing_with(status_codes::UPLOADING);
         session.level(0.9);
         assert_eq!(session.complete("short", false), Ok(true));
-        assert!(matches!(broker.request(), Request::RegisterProvider { .. }));
-        assert!(matches!(broker.request(), Request::Begin { .. }));
-        assert!(
-            matches!(broker.request(), Request::Processing { session } if session == "captured")
-        );
-        assert!(matches!(broker.request(), Request::Complete { .. }));
+        assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
+        assert!(matches!(broker.request(), ProviderRequest::Begin));
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Status { session, status }
+                if session == "s-1"
+                    && status.phase == SessionPhase::Processing
+                    && status.code.as_deref() == Some(status_codes::UPLOADING)
+        ));
+        assert!(matches!(broker.request(), ProviderRequest::Complete { .. }));
+        drop(client);
     }
 
     #[test]
-    fn dropping_recording_or_undo_cancels_captured_target() {
+    fn dropping_recording_cancels_captured_or_pending_offer() {
         for scenario in [Scenario::Accepted, Scenario::PendingOffer] {
-            let broker = Broker::new(scenario);
-            let (session, ready) = broker.session();
-            assert!(matches!(broker.request(), Request::RegisterProvider { .. }));
-            assert!(matches!(broker.request(), Request::Begin { .. }));
+            let broker = MockBroker::new(scenario);
+            let (client, events) = broker.client();
+            let session = client.begin();
+            assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
+            assert!(matches!(broker.request(), ProviderRequest::Begin));
             if matches!(scenario, Scenario::Accepted) {
-                ready.recv_timeout(Duration::from_secs(3)).unwrap();
+                let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
             }
             drop(session);
-            assert!(
-                matches!(broker.request(), Request::Cancel { session } if session == "captured")
-            );
+            assert!(matches!(
+                broker.request(),
+                ProviderRequest::Cancel { session, .. } if session == "s-1"
+            ));
+            drop(client);
         }
+    }
+
+    #[test]
+    fn heartbeat_keeps_processing_session_alive_and_stops_on_complete() {
+        let broker = MockBroker::new(Scenario::Accepted);
+        let (client, events) = broker.client();
+        let session = client.begin();
+        let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
+        assert!(matches!(broker.request(), ProviderRequest::Begin));
+        session.processing_with(status_codes::UPLOADING);
+        assert!(matches!(
+            broker.request(),
+            ProviderRequest::Status { session, .. } if session == "s-1"
+        ));
+        // Within ~700 ms, a heartbeat MUST arrive (interval is 500 ms).
+        let hb = broker
+            .requests
+            .recv_timeout(Duration::from_millis(1200))
+            .expect("heartbeat during Processing");
+        assert!(matches!(hb, ProviderRequest::Heartbeat { session } if session == "s-1"));
+        assert_eq!(session.complete("done", false), Ok(true));
+        assert!(matches!(broker.request(), ProviderRequest::Complete { .. }));
+        // No further heartbeats after complete.
+        assert!(broker
+            .requests
+            .recv_timeout(Duration::from_millis(700))
+            .is_err());
+        drop(client);
+    }
+
+    #[test]
+    fn start_session_target_updated_context_end_requested_and_stale_resolve_end() {
+        let home = tempfile::tempdir().unwrap();
+        let sock = home.path().join("provider.sock");
+        let endpoint = home.path().join("endpoint.json");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::fs::write(
+            &endpoint,
+            serde_json::to_vec(&Endpoint {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                transport: Transport::Unix,
+                consumer: None,
+                provider: Some(sock.to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // 1. hello
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            let features = match req {
+                ProviderRequest::Hello { features, .. } => features,
+                other => panic!("expected hello, got {other:?}"),
+            };
+            write_all(
+                &mut stream,
+                &encode_ok(
+                    cmd.id,
+                    &HelloReply {
+                        major: PROTOCOL_MAJOR,
+                        minor: PROTOCOL_MINOR,
+                        features: features.clone(),
+                    },
+                )
+                .unwrap(),
+            );
+
+            // 2. Broker sends start_session with target icon and initial context.
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::StartSession {
+                    session: "s-start".into(),
+                    captured: true,
+                    target: Some(ApplicationInfo {
+                        id: "org.app.one".into(),
+                        name: "App One".into(),
+                        icon_png: Some(test_icon_png([0, 255, 0, 255])),
+                    }),
+                    context: Some(DictationContext {
+                        field_kind: Some("chat".into()),
+                        before_cursor: Some("Hi ".into()),
+                        ..Default::default()
+                    }),
+                    features: features.clone(),
+                })
+                .unwrap(),
+            );
+
+            // 3. Expect start_result(accepted: true).
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::StartResult {
+                    session,
+                    accepted: true,
+                    ..
+                } if session == "s-start"
+            ));
+            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+
+            // 4. Mid-session claim transfer: target_updated replaces icon and clears context!
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::TargetUpdated {
+                    session: "s-start".into(),
+                    captured: true,
+                    target: Some(ApplicationInfo {
+                        id: "org.app.two".into(),
+                        name: "App Two".into(),
+                        icon_png: Some(test_icon_png([0, 0, 255, 255])),
+                    }),
+                    context: None,
+                    features: vec![FEATURE_END_INTENT.into(), FEATURE_CONTEXT.into()],
+                })
+                .unwrap(),
+            );
+
+            // 5. Mid-session context update.
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::Context {
+                    session: "s-start".into(),
+                    context: Some(DictationContext {
+                        field_kind: Some("code".into()),
+                        ..Default::default()
+                    }),
+                })
+                .unwrap(),
+            );
+
+            // 6. Broker sends stale end_requested(1), rejects resolve_end(1, accepted: true)
+            //    with invalid_state, then sends fresh end_requested(2) and accepts resolve_end(2).
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::EndRequested {
+                    session: "s-start".into(),
+                    request_id: 1,
+                })
+                .unwrap(),
+            );
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::ResolveEnd {
+                    session,
+                    request_id: 1,
+                    accepted: true,
+                    ..
+                } if session == "s-start"
+            ));
+            write_all(
+                &mut stream,
+                &encode_error(cmd.id, &ApiError::new("invalid_state", "stale end request"))
+                    .unwrap(),
+            );
+
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::EndRequested {
+                    session: "s-start".into(),
+                    request_id: 2,
+                })
+                .unwrap(),
+            );
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::ResolveEnd {
+                    session,
+                    request_id: 2,
+                    accepted: true,
+                    ..
+                } if session == "s-start"
+            ));
+            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+
+            // 7. Complete and finish.
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Complete { session, transcript }
+                    if session == "s-start" && transcript.text == "transferred"
+            ));
+            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::Finished {
+                    session: "s-start".into(),
+                    applied: true,
+                    message: None,
+                })
+                .unwrap(),
+            );
+        });
+
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let client = BrokerClient::start_with(
+            Some(endpoint),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        );
+
+        let incoming = match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::StartSession(s) => s,
+            _ => panic!("expected StartSession"),
+        };
+        let session = incoming.accept().unwrap();
+        assert_eq!(
+            session.icon().unwrap().pixels.get_pixel(32, 32).0,
+            [0, 255, 0, 255]
+        );
+        assert_eq!(
+            session.context().unwrap().field_kind.as_deref(),
+            Some("chat")
+        );
+
+        // Wait for claim TargetUpdated (icon switches to blue, context cleared then updated to code).
+        let updated_icon = match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::Destination { id, icon } if id == session.id => icon.unwrap(),
+            _ => panic!("expected Destination update"),
+        };
+        assert_eq!(updated_icon.pixels.get_pixel(32, 32).0, [0, 0, 255, 255]);
+
+        // Wait for first EndRequested (stale -> Broker rejects with invalid_state).
+        match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::EndRequested { id, request_id: 1 } if id == session.id => {}
+            _ => panic!("expected EndRequested(1)"),
+        }
+        assert_eq!(
+            session.context().unwrap().field_kind.as_deref(),
+            Some("code")
+        );
+        assert!(client.resolve_end(session.id, 1, true, None, None).is_err());
+
+        // Second EndRequested succeeds.
+        match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::EndRequested { id, request_id: 2 } if id == session.id => {}
+            _ => panic!("expected EndRequested(2)"),
+        }
+        assert!(client.resolve_end(session.id, 2, true, None, None).is_ok());
+
+        assert_eq!(session.complete("transferred", false), Ok(true));
+        drop(client);
+        server.join().unwrap();
     }
 }

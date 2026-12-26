@@ -312,25 +312,31 @@ function createPasteRouter(send, alive, timeout = 65_000) {
 function createCloudRetry(send, callback, delay = 1000) {
   let active = null, timer = null, attempt = 0, notification = null;
   let retrying = false, running = false, started = false, empty = false, generation = 0;
-  const clear = () => { if (timer) clearTimeout(timer); timer = null; };
+  let retryDeadline = 0, lastRetryReason = null;
+  const clear = () => { if (timer) clearTimeout(timer); timer = null; retryDeadline = 0; };
+  const reasonOf = (payload = notification) => (payload?.type === "NoInternet" ? "offline" : "network_error");
   const state = (value, extra = {}) => send({ op: "cloudState", value, id: active, attempt, ...extra });
   const release = (value) => {
     state(value);
-    clear(); active = null; retrying = false; running = false; generation++;
+    clear(); active = null; retrying = false; running = false; lastRetryReason = null; generation++;
   };
   const retry = () => {
     if (active === null || timer || running || empty) return;
     retrying = true;
     const retryAfterMs = Math.min(30000, delay * 2 ** Math.min(attempt, 5));
-    state("retryWaiting", { attempt: attempt + 1, retryAfterMs });
+    const reason = reasonOf();
+    retryDeadline = Date.now() + retryAfterMs;
+    lastRetryReason = reason;
+    state("retryWaiting", { attempt: attempt + 1, retryAfterMs, reason });
     timer = setTimeout(async () => {
       timer = null;
+      retryDeadline = 0;
       const current = generation;
       if (active === null) return;
       const id = active;
       running = true;
       const number = ++attempt;
-      state("retrying");
+      state("retrying", { reason: reasonOf() });
       let result;
       try {
         result = await callback(notification ?? { type: "TranscriptionError" });
@@ -350,7 +356,7 @@ function createCloudRetry(send, callback, delay = 1000) {
   };
   return {
     get active() { return active; },
-    start(id) { clear(); generation++; active = id; attempt = 0; notification = null; retrying = false; running = false; started = false; empty = false; },
+    start(id) { clear(); generation++; active = id; attempt = 0; notification = null; retrying = false; running = false; started = false; empty = false; lastRetryReason = null; },
     recording() { started = true; },
     noSpeech(id) {
       if (active !== id) return;
@@ -379,11 +385,20 @@ function createCloudRetry(send, callback, delay = 1000) {
       }
       if (payload.type === "TranscriptionError" || payload.type === "NoInternet") {
         notification = payload;
-        retry();
+        if (timer && payload.type === "NoInternet" && lastRetryReason !== "offline") {
+          lastRetryReason = "offline";
+          state("retryWaiting", {
+            attempt: attempt + 1,
+            retryAfterMs: Math.max(0, retryDeadline - Date.now()),
+            reason: "offline",
+          });
+        } else {
+          retry();
+        }
       }
       return true;
     },
-    close() { clear(); generation++; active = null; retrying = false; running = false; },
+    close() { clear(); generation++; active = null; retrying = false; running = false; lastRetryReason = null; },
   };
 }
 
@@ -937,7 +952,7 @@ function build(electron) {
 
   const brokerPastes = createPasteRouter((message) => daemon.send(message), () => Boolean(daemon?.alive));
   const cloudRetry = createCloudRetry((message) => {
-    trace({ ev: "cloud.state", value: message.value, id: message.id, attempt: message.attempt, retryAfterMs: message.retryAfterMs });
+    trace({ ev: "cloud.state", value: message.value, id: message.id, attempt: message.attempt, retryAfterMs: message.retryAfterMs, reason: message.reason });
     daemon?.send(message);
   }, async (payload) => {
     if (typeof globalThis.wisprHeadlessRetryLastText !== "function") throw new Error("Wispr Retry handler is unavailable");

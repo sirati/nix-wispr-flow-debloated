@@ -501,6 +501,8 @@ struct State {
     /// When it ended (`finish`).
     ended: Option<Instant>,
     cancelled: bool,
+    loaded: bool,
+    on_loaded: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct Shared {
@@ -627,6 +629,22 @@ impl Dictation {
         }
         self.outcome.as_ref()?.as_ref().err().cloned()
     }
+
+    /// Whether the underlying model server has finished loading.
+    pub fn is_loaded(&self) -> bool {
+        self.shared.state().loaded
+    }
+
+    /// Run `f` immediately if the model is already loaded, or once loading finishes.
+    pub fn on_loaded(&self, f: impl FnOnce() + Send + 'static) {
+        let mut state = self.shared.state();
+        if state.loaded {
+            drop(state);
+            f();
+        } else {
+            state.on_loaded = Some(Box::new(f));
+        }
+    }
 }
 
 fn stopped() -> String {
@@ -654,6 +672,14 @@ fn work<E: Engine>(
         Ok(e) => e,
         Err(e) => return (Err(e), None),
     };
+    let on_loaded = {
+        let mut state = shared.state();
+        state.loaded = true;
+        state.on_loaded.take()
+    };
+    if let Some(cb) = on_loaded {
+        cb();
+    }
     let loaded = begun.elapsed();
     let idle = {
         let state = shared.state();

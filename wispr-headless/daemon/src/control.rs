@@ -40,6 +40,14 @@ pub enum WisprKey {
     Popo,
 }
 
+/// Whether and how audio capture is active right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    None,
+    PttHeld,
+    HandsFree,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     /// A hold binding went down: perhaps a dictation, so record silently.
@@ -50,8 +58,12 @@ pub enum Input {
     HandsFree,
     /// Stop and transcribe.
     End,
+    /// A Consumer requested end of a hands-free session via DDP `end`.
+    RemoteEnd,
     /// Not a dictation after all, or Escape: drop it.
     Cancel,
+    /// Broker or Consumer terminated the active capturing session.
+    RemoteCancel,
     /// Wispr's `status:dictationStatus`.
     WisprStatus(String),
     /// `status:popo`: Wispr's dictation is hands-free.
@@ -89,6 +101,9 @@ pub enum Action {
     /// Stop the local dictation untranscribed, keeping it for a while for
     /// the bar's Undo.
     CancelLocal,
+    /// Abort the local dictation untranscribed without offering Undo (remote
+    /// broker/consumer cancellation or disconnect).
+    AbortLocal,
     /// Transcribe the cancelled local dictation after all (then
     /// Input::Transcribed).
     UndoLocal,
@@ -173,6 +188,33 @@ impl Control {
     /// for Wispr's own dictation then.
     pub fn busy(&self) -> bool {
         self.phase != Phase::Idle
+    }
+
+    /// Whether a new dictation (such as a Broker `start_session`) can start.
+    pub fn can_start(&self) -> bool {
+        self.phase == Phase::Idle && !self.wispr_recording
+    }
+
+    /// Active capture mode for DDP 0.1 `end_requested` arbitration.
+    pub fn capture_mode(&self) -> CaptureMode {
+        match self.phase {
+            Phase::Local {
+                hands_free: true, ..
+            }
+            | Phase::Wispr { hands_free: true } => CaptureMode::HandsFree,
+            Phase::Local {
+                hands_free: false, ..
+            }
+            | Phase::Wispr { hands_free: false } => CaptureMode::PttHeld,
+            Phase::Idle | Phase::Armed | Phase::Swallow if self.wispr_recording => {
+                if self.wispr_hands_free {
+                    CaptureMode::HandsFree
+                } else {
+                    CaptureMode::PttHeld
+                }
+            }
+            Phase::Idle | Phase::Armed | Phase::Swallow => CaptureMode::None,
+        }
     }
 
     /// For the log.
@@ -290,10 +332,53 @@ impl Control {
                 self.end(&mut out);
                 self.phase = Phase::Idle;
             }
+            Input::RemoteEnd => match self.phase {
+                Phase::Local {
+                    hands_free: true, ..
+                }
+                | Phase::Wispr { hands_free: true } => {
+                    self.end(&mut out);
+                    self.phase = Phase::Idle;
+                    out.push(Action::ResetShortcut);
+                }
+                Phase::Idle | Phase::Swallow if self.wispr_recording && self.wispr_hands_free => {
+                    out.push(Action::WisprClick("stop"));
+                    out.push(Action::ResetShortcut);
+                }
+                _ => {}
+            },
             Input::Cancel => {
                 self.cancel(&mut out);
                 self.phase = Phase::Idle;
             }
+            Input::RemoteCancel => match self.phase {
+                Phase::Local { .. } => {
+                    out.push(Action::AbortLocal);
+                    out.push(Action::BarStatus(if self.finishing > 0 {
+                        "processing"
+                    } else {
+                        "idle"
+                    }));
+                    if self.finishing == 0 {
+                        self.local_bar = false;
+                    }
+                    self.phase = Phase::Idle;
+                    out.push(Action::ResetShortcut);
+                }
+                Phase::Wispr { .. } => {
+                    out.push(Action::WisprClick("cancel"));
+                    out.push(Action::DropEarly);
+                    self.release_ptt(&mut out);
+                    self.phase = Phase::Idle;
+                    out.push(Action::ResetShortcut);
+                }
+                Phase::Idle | Phase::Swallow if self.wispr_recording => {
+                    out.push(Action::WisprClick("cancel"));
+                    self.release_ptt(&mut out);
+                    out.push(Action::ResetShortcut);
+                }
+                _ => {}
+            },
             Input::WisprStatus(value) => match value.as_str() {
                 "initializing" => {
                     if self.local_recording() {
@@ -709,6 +794,10 @@ mod tests {
                     assert!(self.local);
                     self.local = false;
                     self.cancelled = true;
+                }
+                AbortLocal => {
+                    assert!(self.local);
+                    self.local = false;
                 }
                 FailLocal(_) => {
                     assert!(self.local);
@@ -1238,5 +1327,81 @@ mod tests {
         }
         assert!(!s.recording());
         assert!(!s.ctl.local_bar, "the bar was left on a local dictation");
+    }
+
+    #[test]
+    fn capture_mode_and_can_start_reflect_recording_state() {
+        let mut s = Sim::new();
+        assert!(s.ctl.can_start());
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::None);
+
+        // Armed hold key blocks new starts until resolved.
+        s.down(0, COMMAND);
+        assert!(!s.ctl.can_start());
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::None);
+        s.advance(200);
+        assert!(!s.ctl.can_start());
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::PttHeld);
+
+        // Once processing starts (not capturing), can_start is true again.
+        s.up(1_000, COMMAND);
+        assert!(s.ctl.can_start());
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::None);
+        assert_eq!(s.finishing, 1);
+
+        // Double press enters HandsFree.
+        s.tap(1_200, COMMAND);
+        s.down(1_400, COMMAND);
+        s.up(1_450, COMMAND);
+        assert!(!s.ctl.can_start());
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::HandsFree);
+
+        // RemoteEnd stops hands-free and resets the shortcut chord cleanly.
+        s.feed(Input::RemoteEnd);
+        assert!(!s.local);
+        assert!(s.ctl.can_start());
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::None);
+
+        // Next hotkey press starts a new dictation cleanly (chord is no longer latched).
+        s.down(2_000, COMMAND);
+        s.advance(2_300);
+        assert!(s.local);
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::PttHeld);
+
+        // RemoteEnd is ignored while PTT key is held.
+        s.feed(Input::RemoteEnd);
+        assert!(s.local);
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::PttHeld);
+
+        // RemoteCancel aborts even while PTT key is held, without offering Undo.
+        s.feed(Input::RemoteCancel);
+        assert!(!s.local);
+        assert!(!s.cancelled);
+        s.up(3_000, COMMAND);
+        assert!(s.ctl.can_start());
+        s.settle(4_000);
+    }
+
+    #[test]
+    fn remote_end_stops_hands_free_wispr_and_external_wispr() {
+        let mut s = Sim::new();
+        s.tap(0, OPTION);
+        s.down(200, OPTION);
+        s.up(250, OPTION);
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::HandsFree);
+        s.feed(Input::RemoteEnd);
+        assert_eq!(s.wispr, WisprSim::Idle);
+        assert!(s.ctl.can_start());
+
+        // External Wispr hands-free dictation.
+        s.wispr = WisprSim::Locked;
+        s.wispr_begin();
+        s.feed(Input::WisprPopo);
+        assert!(!s.ctl.can_start());
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::HandsFree);
+        s.feed(Input::RemoteEnd);
+        assert_eq!(s.clicks.last(), Some(&"stop"));
+        s.wispr_status("idle");
+        assert!(s.ctl.can_start());
     }
 }
