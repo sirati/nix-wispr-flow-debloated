@@ -222,6 +222,12 @@ impl Recording {
         &self.uuid
     }
 
+    /// Drains any partial chunk buffered by `poll()` before switching this
+    /// recording over to `poll_pcm()` (e.g. during a Broker security switch).
+    pub fn take_pending_pcm(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.chunker.pending)
+    }
+
     fn chunk_event(&mut self, pcm: &[u8]) -> Event {
         if self.first_chunk.is_none() {
             self.first_chunk = Some(Instant::now());

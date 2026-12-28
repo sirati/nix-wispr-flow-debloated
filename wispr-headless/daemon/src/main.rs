@@ -82,6 +82,9 @@ struct Config {
     /// sounds of their own, so the key pressed can be heard.
     local_start_sound: Option<String>,
     local_stop_sound: Option<String>,
+    /// Played when the dictation broker rejects a dictation for insufficient
+    /// provider security or switches providers on a security boundary.
+    security_warning_sound: Option<String>,
     /// Figtree for the bar's text (Linux; macOS uses its system font).
     fonts: Option<String>,
     /// Where dictations this process starts itself go (`dictate`), unless
@@ -138,6 +141,7 @@ fn config() -> Config {
     let mut local_fill = bar::LOCAL_FILL;
     let mut local_start_sound = None;
     let mut local_stop_sound = None;
+    let mut security_warning_sound = None;
     let mut run = Run::Shim;
     let mut hotkeys = Vec::new();
     let mut typing = typing::Options::default();
@@ -201,6 +205,9 @@ fn config() -> Config {
             "--bar-color" => fill = args.next().and_then(|c| color(&c)).unwrap_or(fill),
             "--local-start-sound" => local_start_sound = args.next().filter(|p| !p.is_empty()),
             "--local-stop-sound" => local_stop_sound = args.next().filter(|p| !p.is_empty()),
+            "--security-warning-sound" => {
+                security_warning_sound = args.next().filter(|p| !p.is_empty())
+            }
             "--local-bar-color" => {
                 local_fill = args.next().and_then(|c| color(&c)).unwrap_or(local_fill)
             }
@@ -242,6 +249,7 @@ fn config() -> Config {
         sounds,
         local_start_sound,
         local_stop_sound,
+        security_warning_sound,
         fonts,
         backend,
         asr_config,
@@ -453,6 +461,114 @@ struct CloudCapture {
     level: bar::LevelScale,
     viz_level: bar::VizLevelScale,
     since: Instant,
+}
+
+struct SecurityHandoff {
+    recording: Option<Recording>,
+    buffered_pcm: Vec<u8>,
+    hands_free: bool,
+    ended: bool,
+    deadline: Instant,
+}
+
+const SECURITY_HANDOFF_TIMEOUT: Duration = Duration::from_millis(1_500);
+const SUPPRESS_SECURITY_REJECT_TTL: Duration = Duration::from_secs(5);
+const SECURITY_NOTICE_TITLE: &str = "Blocked: secure provider required";
+const SECURITY_NOTICE_FOR: Duration = Duration::from_secs(4);
+
+fn play_security_warning(cfg: &Config, out: &Out) {
+    if let Some(sound) = &cfg.security_warning_sound {
+        play_file(cfg, sound, out);
+    }
+}
+
+fn show_security_blocked_notice(
+    local_notice: &mut Option<LocalNotice>,
+    pill_tx: &mpsc::Sender<PillCommand>,
+) {
+    *local_notice = Some(LocalNotice {
+        dictation: None,
+        text: None,
+    });
+    let _ = pill_tx.send(PillCommand::Notify {
+        title: SECURITY_NOTICE_TITLE.into(),
+        actions: Vec::new(),
+        timeout: SECURITY_NOTICE_FOR,
+        local: false,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adopt_local_session(
+    asr: &asr::Asr,
+    recording: Recording,
+    buffered_pcm: Vec<u8>,
+    session: destination::Session,
+    hands_free: bool,
+    local: &mut Option<Local>,
+    shown_destination: &mut Option<u64>,
+    pill_tx: &mpsc::Sender<PillCommand>,
+    pending: &mut std::collections::VecDeque<control::Input>,
+) {
+    let icon = session.icon();
+    *shown_destination = Some(session.id);
+    let _ = pill_tx.send(PillCommand::Destination(icon));
+    let mut dictation = asr.start_with_live(Some(Arc::new(session.status_handle())));
+    if !buffered_pcm.is_empty() {
+        dictation.feed(&buffered_pcm);
+    }
+    *local = Some(Local {
+        recording,
+        dictation,
+        level: bar::LevelScale::new(),
+        viz_level: bar::VizLevelScale::new(),
+        destination: session,
+    });
+    let _ = pill_tx.send(PillCommand::Local);
+    let _ = pill_tx.send(PillCommand::Status("listening".into()));
+    if hands_free {
+        let _ = pill_tx.send(PillCommand::Popo);
+    }
+    let _ = pill_tx.send(PillCommand::Mic(true));
+    pending.push_back(control::Input::SwitchToLocal { hands_free });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_cloud_job_for_security(
+    id: u64,
+    cloud: &mut cloud::Queue<destination::Session>,
+    out: &Out,
+    slot_pressed: &mut Option<(u64, Instant)>,
+    cancelled_unbound: &mut Option<(u64, Instant)>,
+    shown_destination: &mut Option<u64>,
+    pill_tx: &mpsc::Sender<PillCommand>,
+) {
+    let was_active = cloud.active == Some(id);
+    let was_external = cloud.jobs.get(&id).is_some_and(|j| j.external);
+    let was_active_unbound =
+        was_active && cloud.jobs.get(&id).is_some_and(|j| j.uuid.is_none() && !j.external);
+    cloud.cancel(id);
+    if was_active {
+        out.send(&Event::Click {
+            action: "cancel".into(),
+        });
+        if !was_external {
+            out.send(&Event::WisprKey {
+                action: "ptt".into(),
+                down: false,
+            });
+        }
+        if slot_pressed.is_some_and(|(jid, _)| jid == id) {
+            *slot_pressed = None;
+        }
+        if was_active_unbound {
+            *cancelled_unbound = Some((id, Instant::now() + Duration::from_millis(1_500)));
+        }
+    }
+    if *shown_destination == Some(id) {
+        *shown_destination = None;
+        let _ = pill_tx.send(PillCommand::Destination(None));
+    }
 }
 
 fn finish_cloud(
@@ -829,6 +945,7 @@ fn serve(
         }
         paths.extend(cfg.local_start_sound.iter().cloned());
         paths.extend(cfg.local_stop_sound.iter().cloned());
+        paths.extend(cfg.security_warning_sound.iter().cloned());
         for path in sound_mac::prepare(paths) {
             log(format!(
                 "cannot preload sound {path}; using configured player"
@@ -893,7 +1010,7 @@ fn serve(
     let internal = cmd_tx.clone();
     let broker = {
         let broker_tx = cmd_tx.clone();
-        destination::BrokerClient::start(move |event| {
+        destination::BrokerClient::start(asr.is_some(), move |event| {
             let cmd = match event {
                 destination::BrokerEvent::Destination { id, icon } => {
                     Command::Destination { id, icon }
@@ -907,6 +1024,15 @@ fn serve(
                 destination::BrokerEvent::SessionEnded { id, code, message } => {
                     Command::BrokerSessionEnded { id, code, message }
                 }
+                destination::BrokerEvent::SecurityRejected {
+                    id,
+                    backend,
+                    message,
+                } => Command::BrokerSecurityRejected {
+                    id,
+                    backend,
+                    message,
+                },
             };
             let _ = broker_tx.send(Some(cmd));
         })
@@ -1017,6 +1143,10 @@ fn serve(
     let mut pending_session: Option<destination::Session> = None;
     let mut cloud = cloud::Queue::<destination::Session>::default();
     let mut cloud_capture: Option<CloudCapture> = None;
+    let mut security_handoff: Option<SecurityHandoff> = None;
+    let mut suppressed_security_reject: Option<(u64, Instant)> = None;
+    let mut suppress_next_local_start_sound = false;
+    let mut cancelled_unbound: Option<(u64, Instant)> = None;
     let mut upstream_busy = false;
     // Wispr's last status while no job of ours had the slot, and when.
     let mut upstream_status = (String::from("idle"), Instant::now());
@@ -1035,9 +1165,13 @@ fn serve(
     // What control.rs is told; its answers may tell it more.
     let mut pending: std::collections::VecDeque<control::Input> = Default::default();
     loop {
-        let wait = if recording.is_some() || local.is_some() || cloud_capture.is_some() {
+        let wait = if recording.is_some()
+            || local.is_some()
+            || cloud_capture.is_some()
+            || security_handoff.is_some()
+        {
             Duration::from_millis(5)
-        } else if early.is_some() {
+        } else if early.is_some() || cancelled_unbound.is_some() {
             Duration::from_millis(25)
         } else if !cloud.jobs.is_empty() {
             Duration::from_secs(1)
@@ -1069,7 +1203,7 @@ fn serve(
                     continue;
                 }
                 let before = ctl.describe();
-                let mut refused = cloud_capture.is_some();
+                let mut refused = cloud_capture.is_some() || security_handoff.is_some();
                 for a in ctl.input(control::Input::WisprStart, Instant::now()) {
                     refused |= a == Action::RefuseWisprStart;
                 }
@@ -1099,7 +1233,7 @@ fn serve(
                     };
                     match started {
                         Ok(r) => {
-                            let destination = broker.begin();
+                            let destination = broker.begin(Backend::Wispr);
                             let id = destination.id;
                             if let Some(active_id) = cloud.active {
                                 if let Some(job) = cloud
@@ -1167,7 +1301,11 @@ fn serve(
                 let _ = relist.send(());
             }
             Ok(Some(Command::Relisted)) => {
-                if recording.is_none() && local.is_none() && cloud_capture.is_none() {
+                if recording.is_none()
+                    && local.is_none()
+                    && cloud_capture.is_none()
+                    && security_handoff.is_none()
+                {
                     prepare(&mut ready, &ranked);
                 }
             }
@@ -1178,6 +1316,7 @@ fn serve(
                     && early.is_none()
                     && local.is_none()
                     && cloud_capture.is_none()
+                    && security_handoff.is_none()
                     && !ctl.busy()
                 {
                     let mic = chosen(&ranked);
@@ -1240,12 +1379,20 @@ fn serve(
                         destination.level(value);
                     }
                 }
-                if ctl.wispr_owns_bar() && cloud_capture.is_none() && local.is_none() {
+                if ctl.wispr_owns_bar()
+                    && cloud_capture.is_none()
+                    && local.is_none()
+                    && security_handoff.is_none()
+                {
                     let _ = pill_tx.send(PillCommand::Level(value));
                 }
             }
             Ok(Some(Command::Mic { active })) => {
-                if ctl.wispr_owns_bar() && cloud_capture.is_none() && local.is_none() {
+                if ctl.wispr_owns_bar()
+                    && cloud_capture.is_none()
+                    && local.is_none()
+                    && security_handoff.is_none()
+                {
                     let _ = pill_tx.send(PillCommand::Mic(active));
                 }
             }
@@ -1270,17 +1417,29 @@ fn serve(
                         });
                     }
                 }
-                if ctl.wispr_owns_bar() && cloud_capture.is_none() && local.is_none() {
+                if ctl.wispr_owns_bar()
+                    && cloud_capture.is_none()
+                    && local.is_none()
+                    && security_handoff.is_none()
+                {
                     let _ = pill_tx.send(PillCommand::Silence(value));
                 }
             }
             Ok(Some(Command::Commanding { active })) => {
-                if ctl.wispr_owns_bar() && cloud_capture.is_none() && local.is_none() {
+                if ctl.wispr_owns_bar()
+                    && cloud_capture.is_none()
+                    && local.is_none()
+                    && security_handoff.is_none()
+                {
                     let _ = pill_tx.send(PillCommand::CommandMode(active));
                 }
             }
             Ok(Some(Command::Indicator { state })) => {
-                if ctl.wispr_owns_bar() && cloud_capture.is_none() && local.is_none() {
+                if ctl.wispr_owns_bar()
+                    && cloud_capture.is_none()
+                    && local.is_none()
+                    && security_handoff.is_none()
+                {
                     let _ = pill_tx.send(PillCommand::Indicator(state));
                 }
             }
@@ -1353,7 +1512,10 @@ fn serve(
             }
             Ok(Some(Command::Hotkey(inputs))) => pending.extend(inputs),
             Ok(Some(Command::BarClick(action))) => {
-                pending.push_back(match (action.as_str(), cloud_capture.is_some()) {
+                pending.push_back(match (
+                    action.as_str(),
+                    cloud_capture.is_some() || security_handoff.is_some(),
+                ) {
                     ("startLocal", false) if asr.is_some() => control::Input::Start {
                         backend: Backend::Local,
                         hands_free: true,
@@ -1390,25 +1552,322 @@ fn serve(
                 }
             }
             Ok(Some(Command::BrokerStartSession(incoming))) => {
-                if !ctl.can_start()
+                let is_security_switch = incoming.reason.as_deref()
+                    == Some(dictation_api::start_reasons::SECURITY_SWITCH);
+                if is_security_switch
+                    && incoming.backend == Backend::Local
+                    && security_handoff.is_some()
+                {
+                    // Ordering 3: completes a pending handoff (warning sound already played).
+                    let handoff = security_handoff.take().unwrap();
+                    let Some(asr) = asr.as_ref() else {
+                        incoming.reject("no local model");
+                        let _ = pill_tx.send(PillCommand::Mic(false));
+                        let _ = pill_tx.send(PillCommand::Status("idle".into()));
+                        pending.push_back(control::Input::RemoteCancel);
+                        show_security_blocked_notice(&mut local_notice, pill_tx);
+                        let _ = relist.send(());
+                        continue;
+                    };
+                    match incoming.accept() {
+                        Ok(session) => {
+                            if handoff.ended {
+                                let icon = session.icon();
+                                local_processing.insert(session.id, icon.clone());
+                                shown_destination = Some(session.id);
+                                let _ = pill_tx.send(PillCommand::Destination(icon));
+                                let _ = pill_tx.send(PillCommand::Local);
+                                let mut dictation = asr
+                                    .start_with_live(Some(Arc::new(session.status_handle())));
+                                if !handoff.buffered_pcm.is_empty() {
+                                    dictation.feed(&handoff.buffered_pcm);
+                                }
+                                transcribe((dictation, session), &internal);
+                                pending.push_back(control::Input::SwitchToLocal {
+                                    hands_free: handoff.hands_free,
+                                });
+                                pending.push_back(control::Input::End);
+                                let _ = relist.send(());
+                            } else if let Some(rec) = handoff.recording {
+                                adopt_local_session(
+                                    asr,
+                                    rec,
+                                    handoff.buffered_pcm,
+                                    session,
+                                    handoff.hands_free,
+                                    &mut local,
+                                    &mut shown_destination,
+                                    pill_tx,
+                                    &mut pending,
+                                );
+                            } else {
+                                session.cancel_with(
+                                    Some(dictation_api::ended_codes::ERROR),
+                                    Some("microphone stopped during security handoff".into()),
+                                );
+                                let _ = pill_tx.send(PillCommand::Mic(false));
+                                let _ = pill_tx.send(PillCommand::Status("idle".into()));
+                                pending.push_back(control::Input::RemoteCancel);
+                                show_security_blocked_notice(&mut local_notice, pill_tx);
+                                let _ = relist.send(());
+                            }
+                        }
+                        Err(error) => {
+                            log(format!("broker security_switch start_result failed: {error}"));
+                            let _ = pill_tx.send(PillCommand::Mic(false));
+                            let _ = pill_tx.send(PillCommand::Status("idle".into()));
+                            pending.push_back(control::Input::RemoteCancel);
+                            show_security_blocked_notice(&mut local_notice, pill_tx);
+                            let _ = relist.send(());
+                        }
+                    }
+                } else if is_security_switch
+                    && incoming.backend == Backend::Local
+                    && (cloud_capture.is_some() || recording.is_some())
+                {
+                    // Ordering 2: security_switch arrived before BrokerSecurityRejected(Wispr).
+                    let Some(asr) = asr.as_ref() else {
+                        incoming.reject("no local model");
+                        continue;
+                    };
+                    match incoming.accept() {
+                        Ok(session) => {
+                            play_security_warning(cfg, out);
+                            if let Some(mut capture) = cloud_capture.take() {
+                                let old_id = capture.id;
+                                suppressed_security_reject =
+                                    Some((old_id, Instant::now() + SUPPRESS_SECURITY_REJECT_TTL));
+                                let mut buffered_pcm = cloud
+                                    .jobs
+                                    .get_mut(&old_id)
+                                    .map(|j| std::mem::take(&mut j.audio))
+                                    .unwrap_or_default();
+                                if let Ok(more) = capture.recording.poll_pcm(Duration::ZERO) {
+                                    buffered_pcm.extend_from_slice(&more);
+                                }
+                                cancel_cloud_job_for_security(
+                                    old_id,
+                                    &mut cloud,
+                                    out,
+                                    &mut slot_pressed,
+                                    &mut cancelled_unbound,
+                                    &mut shown_destination,
+                                    pill_tx,
+                                );
+                                adopt_local_session(
+                                    asr,
+                                    capture.recording,
+                                    buffered_pcm,
+                                    session,
+                                    capture.hands_free,
+                                    &mut local,
+                                    &mut shown_destination,
+                                    pill_tx,
+                                    &mut pending,
+                                );
+                            } else if let Some(mut r) = recording.take() {
+                                let old_id = cloud.id_for(r.uuid());
+                                let mut buffered_pcm = old_id
+                                    .and_then(|id| cloud.jobs.get_mut(&id))
+                                    .map(|j| std::mem::take(&mut j.audio))
+                                    .unwrap_or_default();
+                                buffered_pcm.extend_from_slice(&r.take_pending_pcm());
+                                if let Ok(more) = r.poll_pcm(Duration::ZERO) {
+                                    buffered_pcm.extend_from_slice(&more);
+                                }
+                                if let Some(old_id) = old_id {
+                                    suppressed_security_reject = Some((
+                                        old_id,
+                                        Instant::now() + SUPPRESS_SECURITY_REJECT_TTL,
+                                    ));
+                                    cancel_cloud_job_for_security(
+                                        old_id,
+                                        &mut cloud,
+                                        out,
+                                        &mut slot_pressed,
+                                        &mut cancelled_unbound,
+                                        &mut shown_destination,
+                                        pill_tx,
+                                    );
+                                } else {
+                                    out.send(&Event::Click {
+                                        action: "cancel".into(),
+                                    });
+                                }
+                                adopt_local_session(
+                                    asr,
+                                    r,
+                                    buffered_pcm,
+                                    session,
+                                    true,
+                                    &mut local,
+                                    &mut shown_destination,
+                                    pill_tx,
+                                    &mut pending,
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            log(format!("broker security_switch start_result failed: {error}"));
+                        }
+                    }
+                } else if !ctl.can_start()
                     || local.is_some()
                     || cloud_capture.is_some()
                     || recording.is_some()
+                    || security_handoff.is_some()
                 {
                     incoming.reject("already recording");
-                } else if backend == Backend::Local && asr.is_none() {
-                    incoming.reject("no local model");
                 } else {
-                    match incoming.accept() {
-                        Ok(session) => {
-                            pending_session = Some(session);
-                            pending.push_back(control::Input::Start {
-                                backend,
-                                hands_free: true,
-                            });
+                    // Ordering 4 (idle security_switch) or normal Broker start_session.
+                    let target_backend = incoming.backend;
+                    if is_security_switch {
+                        play_security_warning(cfg, out);
+                    }
+                    if target_backend == Backend::Local && asr.is_none() {
+                        incoming.reject("no local model");
+                    } else {
+                        match incoming.accept() {
+                            Ok(session) => {
+                                pending_session = Some(session);
+                                if is_security_switch && target_backend == Backend::Local {
+                                    suppress_next_local_start_sound = true;
+                                }
+                                pending.push_back(control::Input::Start {
+                                    backend: target_backend,
+                                    hands_free: true,
+                                });
+                            }
+                            Err(error) => {
+                                log(format!("broker start_result failed: {error}"));
+                            }
                         }
-                        Err(error) => {
-                            log(format!("broker start_result failed: {error}"));
+                    }
+                }
+            }
+            Ok(Some(Command::BrokerSecurityRejected {
+                id,
+                backend: rejected_backend,
+                message,
+            })) => {
+                if let Some((sup_id, until)) = suppressed_security_reject {
+                    if Instant::now() > until {
+                        suppressed_security_reject = None;
+                    } else if sup_id == id {
+                        suppressed_security_reject = None;
+                        continue;
+                    }
+                }
+                log(format!(
+                    "broker rejected session {id} ({rejected_backend:?}) for insufficient security{}",
+                    message
+                        .as_deref()
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default()
+                ));
+                play_security_warning(cfg, out);
+                match rejected_backend {
+                    Backend::Local => {
+                        if local.as_ref().is_some_and(|l| l.destination.id == id) {
+                            pending.push_back(control::Input::RemoteCancel);
+                        }
+                        if shown_destination == Some(id) {
+                            shown_destination = None;
+                            let _ = pill_tx.send(PillCommand::Destination(None));
+                        }
+                        show_security_blocked_notice(&mut local_notice, pill_tx);
+                    }
+                    Backend::Wispr => {
+                        if cloud_capture.as_ref().is_some_and(|c| c.id == id) {
+                            let mut capture = cloud_capture.take().unwrap();
+                            let mut buffered_pcm = cloud
+                                .jobs
+                                .get_mut(&id)
+                                .map(|j| std::mem::take(&mut j.audio))
+                                .unwrap_or_default();
+                            if let Ok(more) = capture.recording.poll_pcm(Duration::ZERO) {
+                                buffered_pcm.extend_from_slice(&more);
+                            }
+                            cancel_cloud_job_for_security(
+                                id,
+                                &mut cloud,
+                                out,
+                                &mut slot_pressed,
+                                &mut cancelled_unbound,
+                                &mut shown_destination,
+                                pill_tx,
+                            );
+                            if asr.is_some() {
+                                security_handoff = Some(SecurityHandoff {
+                                    recording: Some(capture.recording),
+                                    buffered_pcm,
+                                    hands_free: capture.hands_free,
+                                    ended: false,
+                                    deadline: Instant::now() + SECURITY_HANDOFF_TIMEOUT,
+                                });
+                            } else {
+                                drop(capture.recording);
+                                let _ = pill_tx.send(PillCommand::Mic(false));
+                                let _ = pill_tx.send(PillCommand::Status("idle".into()));
+                                pending.push_back(control::Input::RemoteCancel);
+                                show_security_blocked_notice(&mut local_notice, pill_tx);
+                                let _ = relist.send(());
+                            }
+                        } else if recording.as_ref().and_then(|r| cloud.id_for(r.uuid()))
+                            == Some(id)
+                        {
+                            let mut r = recording.take().unwrap();
+                            let mut buffered_pcm = cloud
+                                .jobs
+                                .get_mut(&id)
+                                .map(|j| std::mem::take(&mut j.audio))
+                                .unwrap_or_default();
+                            buffered_pcm.extend_from_slice(&r.take_pending_pcm());
+                            if let Ok(more) = r.poll_pcm(Duration::ZERO) {
+                                buffered_pcm.extend_from_slice(&more);
+                            }
+                            cancel_cloud_job_for_security(
+                                id,
+                                &mut cloud,
+                                out,
+                                &mut slot_pressed,
+                                &mut cancelled_unbound,
+                                &mut shown_destination,
+                                pill_tx,
+                            );
+                            if asr.is_some() {
+                                security_handoff = Some(SecurityHandoff {
+                                    recording: Some(r),
+                                    buffered_pcm,
+                                    hands_free: true,
+                                    ended: false,
+                                    deadline: Instant::now() + SECURITY_HANDOFF_TIMEOUT,
+                                });
+                            } else {
+                                drop(r);
+                                let _ = pill_tx.send(PillCommand::Mic(false));
+                                let _ = pill_tx.send(PillCommand::Status("idle".into()));
+                                pending.push_back(control::Input::RemoteCancel);
+                                show_security_blocked_notice(&mut local_notice, pill_tx);
+                                let _ = relist.send(());
+                            }
+                        } else if cloud.jobs.contains_key(&id) {
+                            cancel_cloud_job_for_security(
+                                id,
+                                &mut cloud,
+                                out,
+                                &mut slot_pressed,
+                                &mut cancelled_unbound,
+                                &mut shown_destination,
+                                pill_tx,
+                            );
+                            show_security_blocked_notice(&mut local_notice, pill_tx);
+                        } else {
+                            if shown_destination == Some(id) {
+                                shown_destination = None;
+                                let _ = pill_tx.send(PillCommand::Destination(None));
+                            }
+                            show_security_blocked_notice(&mut local_notice, pill_tx);
                         }
                     }
                 }
@@ -1622,6 +2081,11 @@ fn serve(
                 }
                 if matches!(value.as_str(), "idle" | "dismissed" | "empty") {
                     upstream_busy = false;
+                    if cancelled_unbound
+                        .is_some_and(|(cid, _)| cloud.active == Some(cid))
+                    {
+                        cancelled_unbound = None;
+                    }
                     if value == "empty" {
                         if let Some(id) = cloud.active {
                             empty_cloud(&mut cloud, id, out);
@@ -1636,7 +2100,9 @@ fn serve(
                                 cloud_capture = None;
                                 pending.push_back(control::Input::CloudStopped);
                             }
-                            if cloud.jobs.get(&id).is_some_and(|job| job.external) {
+                            if cloud.jobs.get(&id).is_some_and(|job| job.external)
+                                && recording.is_some()
+                            {
                                 recording = None;
                                 pending.push_back(control::Input::CloudStopped);
                             }
@@ -1778,6 +2244,68 @@ fn serve(
                 out.send(&Event::Transcript { text: final_text });
             }
         }
+        if let Some(h) = security_handoff.as_mut() {
+            if let Some(r) = h.recording.as_mut() {
+                match r.poll_pcm(Duration::ZERO) {
+                    Ok(pcm) if !pcm.is_empty() => {
+                        h.buffered_pcm.extend_from_slice(&pcm);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        log(format!("microphone failed during security handoff: {error}"));
+                        h.recording = None;
+                        h.ended = true;
+                    }
+                }
+            }
+        }
+        if security_handoff.is_some() && !pending.is_empty() {
+            let drained: Vec<control::Input> = pending.drain(..).collect();
+            for input in drained {
+                if let Some(h) = security_handoff.as_mut() {
+                    match input {
+                        control::Input::End => {
+                            if let Some(r) = h.recording.take() {
+                                h.buffered_pcm.extend_from_slice(&r.finish_pcm());
+                            }
+                            h.ended = true;
+                            continue;
+                        }
+                        control::Input::HandsFree => {
+                            h.hands_free = true;
+                            continue;
+                        }
+                        control::Input::Cancel => {
+                            security_handoff = None;
+                            let _ = pill_tx.send(PillCommand::Mic(false));
+                            let _ = pill_tx.send(PillCommand::Status("idle".into()));
+                            let _ = relist.send(());
+                            pending.push_back(control::Input::Cancel);
+                            continue;
+                        }
+                        other => {
+                            pending.push_back(other);
+                            continue;
+                        }
+                    }
+                }
+                pending.push_back(input);
+            }
+        }
+        if security_handoff
+            .as_ref()
+            .is_some_and(|h| Instant::now() >= h.deadline)
+        {
+            security_handoff = None;
+            let _ = pill_tx.send(PillCommand::Mic(false));
+            let _ = pill_tx.send(PillCommand::Status("idle".into()));
+            pending.push_back(control::Input::RemoteCancel);
+            show_security_blocked_notice(&mut local_notice, pill_tx);
+            let _ = relist.send(());
+        }
+        if suppressed_security_reject.is_some_and(|(_, until)| Instant::now() > until) {
+            suppressed_security_reject = None;
+        }
         if let Some(capture) = cloud_capture.as_mut() {
             match capture.recording.poll_pcm(Duration::ZERO) {
                 Ok(pcm) => {
@@ -1850,8 +2378,24 @@ fn serve(
                 cloud: &mut cloud,
                 cloud_capture: &mut cloud_capture,
                 local_processing: &mut local_processing,
+                suppress_next_local_start_sound: &mut suppress_next_local_start_sound,
             };
             run_control(&mut ctl, &mut pending, &mut |a| act(a, &mut effects));
+        }
+        if let Some((id, until)) = cancelled_unbound {
+            if cloud.active != Some(id) {
+                cancelled_unbound = None;
+            } else if Instant::now() >= until {
+                cancelled_unbound = None;
+                if cloud
+                    .jobs
+                    .get(&id)
+                    .is_some_and(|j| j.cancelled && j.uuid.is_none() && !j.external)
+                {
+                    upstream_busy = false;
+                    cloud.available();
+                }
+            }
         }
         // Wispr never asked to record the job whose key was pressed (it was
         // still starting, or stuck): its bubble says so and keeps the audio
@@ -1963,7 +2507,11 @@ fn serve(
         processing.sort_by_key(|job| job.id);
         let _ = pill_tx.send(PillCommand::Processing(processing));
         if !local_processing.is_empty() || !cloud.jobs.is_empty() {
-            if local.is_none() && cloud_capture.is_none() && recording.is_none() {
+            if local.is_none()
+                && cloud_capture.is_none()
+                && recording.is_none()
+                && security_handoff.is_none()
+            {
                 let _ = pill_tx.send(PillCommand::Status("idle".into()));
             }
         }
@@ -2065,6 +2613,7 @@ struct Effects<'a> {
     cloud: &'a mut cloud::Queue<destination::Session>,
     cloud_capture: &'a mut Option<CloudCapture>,
     local_processing: &'a mut std::collections::BTreeMap<u64, Option<Arc<icon::Icon>>>,
+    suppress_next_local_start_sound: &'a mut bool,
 }
 
 fn start_cloud(e: &mut Effects, hands_free: bool) -> Option<control::Input> {
@@ -2078,7 +2627,7 @@ fn start_cloud(e: &mut Effects, hands_free: bool) -> Option<control::Input> {
     };
     match started {
         Ok(recording) => {
-            let destination = pending_dest.unwrap_or_else(|| e.broker.begin());
+            let destination = pending_dest.unwrap_or_else(|| e.broker.begin(Backend::Wispr));
             let id = destination.id;
             let icon = destination.icon();
             e.cloud.add(id, destination);
@@ -2141,6 +2690,7 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
             }
         }
         Action::StartLocal { hands_free } => {
+            let suppress_start_sound = std::mem::take(e.suppress_next_local_start_sound);
             let pending_dest = e.pending_session.take();
             let Some(asr) = e.asr else {
                 if let Some(dest) = pending_dest {
@@ -2164,7 +2714,7 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
             };
             match started {
                 Ok(r) => {
-                    let destination = pending_dest.unwrap_or_else(|| e.broker.begin());
+                    let destination = pending_dest.unwrap_or_else(|| e.broker.begin(Backend::Local));
                     let icon = destination.icon();
                     *e.shown_destination = Some(destination.id);
                     let _ = e.pill_tx.send(PillCommand::Destination(icon));
@@ -2182,8 +2732,10 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
                         let _ = e.pill_tx.send(PillCommand::Popo);
                     }
                     let _ = e.pill_tx.send(PillCommand::Mic(true));
-                    if let Some(sound) = &e.cfg.local_start_sound {
-                        play_file(e.cfg, sound, e.out);
+                    if !suppress_start_sound {
+                        if let Some(sound) = &e.cfg.local_start_sound {
+                            play_file(e.cfg, sound, e.out);
+                        }
                     }
                 }
                 Err(error) => {
@@ -2240,7 +2792,7 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
         }
         Action::UndoLocal => match e.local_notice.as_mut().and_then(|n| n.dictation.take()) {
             Some(dictation) => {
-                let destination = e.broker.begin();
+                let destination = e.broker.begin(Backend::Local);
                 dictation.set_live(Some(Arc::new(destination.status_handle())));
                 e.local_processing.insert(destination.id, None);
                 *e.shown_destination = Some(destination.id);
@@ -2320,6 +2872,11 @@ fn act(action: Action, e: &mut Effects) -> Option<control::Input> {
             }
             if action == "cancel" {
                 if let Some(id) = e.cloud.active {
+                    if let Some(job) = e.cloud.jobs.get(&id) {
+                        if job.cancelled || job.timing.is_some() {
+                            return None;
+                        }
+                    }
                     e.cloud.cancel(id);
                     if *e.shown_destination == Some(id) {
                         *e.shown_destination = None;
@@ -2402,6 +2959,7 @@ mod tests {
             sounds: None,
             local_start_sound: None,
             local_stop_sound: None,
+            security_warning_sound: None,
             fonts: None,
             backend: None,
             asr_config: None,

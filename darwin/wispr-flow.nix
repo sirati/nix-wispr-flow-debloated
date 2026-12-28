@@ -84,6 +84,10 @@
 #            (350) and --max-dictation-seconds (600) for its hotkeys
 #   typing   how wispr-headless types what the local model heard: "auto" or
 #            "paste" (Cmd+V, the clipboard put back after), "keys"
+#   securityWarningSound  path to the warning tone played when the dictation
+#            broker rejects a dictation for insufficient provider security or
+#            switches providers (default: two-pulse tone from
+#            ../wispr-headless/local-sounds.nix; null: silent)
 {
   native,
   builders,
@@ -103,6 +107,7 @@
   doublePressMs ? 350,
   maxDictationSeconds ? 600,
   typing ? "auto",
+  securityWarningSound ? "${native.callPackage ../wispr-headless/local-sounds.nix { }}/security-warning.wav",
 }:
 let
   local = {
@@ -266,6 +271,10 @@ let
         (toString doublePressMs)
         "--max-dictation-seconds"
         (toString maxDictationSeconds)
+      ]
+      ++ native.lib.optionals (securityWarningSound != null) [
+        "--security-warning-sound"
+        securityWarningSound
       ]
       ++ native.lib.optionals (localAsr != null) (
         native.lib.optionals (local.startSound != null) [

@@ -53,7 +53,7 @@ else
 
     cargoLock.lockFile = ./Cargo.lock;
     cargoLock.outputHashes = {
-      "dictation-api-0.1.0" = "sha256-zbzpO7WqjzXsa9MkrT4qW2LmpATuJuLyJB4wiTLSOmc=";
+      "dictation-api-0.1.0" = "sha256-eYRrSVka63VBj0dusrOfyICIfHj4wZ6BTU9EZbrZims=";
     };
 
     # Compile here; execute tests only in tests/kde-vm/run-queue.sh. Package

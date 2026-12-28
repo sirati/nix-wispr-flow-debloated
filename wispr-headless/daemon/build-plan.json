@@ -6,13 +6,13 @@
   "workspaceMembers": {
     "wispr-headless": "path+file:///home/sirati/devel/rust/wispr-flow-debloated/wispr-headless/daemon#wispr-headless@0.1.0"
   },
-  "cargoLockHash": "7a1b19e7958b3b67d48c82a4c93021a15cca370be26b9cea70c7f9b674b78fcc",
-  "inputsHash": "9c5b9b51a5f2205bcc076497d7109b5a7385dd649bbaba527d6082beda3529e0",
+  "cargoLockHash": "97e791ed121c6e897303fba99ff5f20dcf3490ca7db3efc6ec81c01722ef941a",
+  "inputsHash": "2444a889e4aea862bdf6496de26349e3f3b56566fb816891daa2c796d395a7ca",
   "manifestHashes": {
-    "Cargo.toml": "b8ffbff7def79b9d27d11eba8760ca67159a5c7cb20d21a3af2bcbd3e95669fb"
+    "Cargo.toml": "212a536ef62d28a4d6489313a74dc35752285f620d0634a3bf23db70557801e3"
   },
   "crates": {
-    "git+https://github.com/sirati/dictation-api?rev=ace85344e7b5d2bc2e1754700f67a7e8e17d04ea#0.1.0": {
+    "git+https://github.com/sirati/dictation-api?rev=b18f1dd16a4077b6b766c62f0243cfcd360f4a93#0.1.0": {
       "crateName": "dictation-api",
       "version": "0.1.0",
       "edition": "2024",
@@ -20,14 +20,14 @@
       "source": {
         "type": "git",
         "url": "https://github.com/sirati/dictation-api",
-        "rev": "ace85344e7b5d2bc2e1754700f67a7e8e17d04ea",
+        "rev": "b18f1dd16a4077b6b766c62f0243cfcd360f4a93",
         "subDir": "crates/client",
-        "sha256": "0rrss8r8jc0y4krf49pf0jjfcqjv58zas96kdgn3b3xanlxykg6d"
+        "sha256": "0swav6x6ai2g9n0rxhgqg1y8i068kyrv4vj7ix0pbsqsb54np13r"
       },
       "features": [],
       "dependencies": [
         {
-          "packageId": "git+https://github.com/sirati/dictation-api?rev=ace85344e7b5d2bc2e1754700f67a7e8e17d04ea#dictation-protocol@0.1.0",
+          "packageId": "git+https://github.com/sirati/dictation-api?rev=b18f1dd16a4077b6b766c62f0243cfcd360f4a93#dictation-protocol@0.1.0",
           "externCrateName": "dictation_protocol"
         },
         {
@@ -60,7 +60,7 @@
       "description": "Application and provider SDK for the local dictation broker",
       "license": "MIT OR Apache-2.0"
     },
-    "git+https://github.com/sirati/dictation-api?rev=ace85344e7b5d2bc2e1754700f67a7e8e17d04ea#dictation-protocol@0.1.0": {
+    "git+https://github.com/sirati/dictation-api?rev=b18f1dd16a4077b6b766c62f0243cfcd360f4a93#dictation-protocol@0.1.0": {
       "crateName": "dictation-protocol",
       "version": "0.1.0",
       "edition": "2024",
@@ -68,9 +68,9 @@
       "source": {
         "type": "git",
         "url": "https://github.com/sirati/dictation-api",
-        "rev": "ace85344e7b5d2bc2e1754700f67a7e8e17d04ea",
+        "rev": "b18f1dd16a4077b6b766c62f0243cfcd360f4a93",
         "subDir": "crates/protocol",
-        "sha256": "0rrss8r8jc0y4krf49pf0jjfcqjv58zas96kdgn3b3xanlxykg6d"
+        "sha256": "0swav6x6ai2g9n0rxhgqg1y8i068kyrv4vj7ix0pbsqsb54np13r"
       },
       "features": [],
       "dependencies": [
@@ -111,7 +111,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "git+https://github.com/sirati/dictation-api?rev=ace85344e7b5d2bc2e1754700f67a7e8e17d04ea#0.1.0",
+          "packageId": "git+https://github.com/sirati/dictation-api?rev=b18f1dd16a4077b6b766c62f0243cfcd360f4a93#0.1.0",
           "externCrateName": "dictation_api"
         },
         {

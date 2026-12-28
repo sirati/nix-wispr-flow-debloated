@@ -625,13 +625,82 @@ impl Drop for RemoteConsumer {
 }
 
 #[cfg(unix)]
+type MockProviderConn = (
+    std::os::unix::net::UnixStream,
+    BufReader<std::os::unix::net::UnixStream>,
+    Vec<String>,
+);
+
+/// Accepts both persistent Provider connections (`"Wispr Flow"` and
+/// `"Wispr Flow Local"`) in any order, completes `hello` for each, and
+/// returns `(wispr_conn, local_conn)`.
+#[cfg(unix)]
+fn accept_dual_providers(
+    listener: &std::os::unix::net::UnixListener,
+) -> (MockProviderConn, MockProviderConn) {
+    use dictation_api::wire::{encode_ok, parse_raw_command, read_frame};
+    use dictation_api::{
+        HelloReply, ProviderRequest, ProviderRole, FEATURE_CONTEXT, FEATURE_END_INTENT,
+        FEATURE_LIVE_TRANSCRIPT, FEATURE_VISUALIZATION, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    };
+    use std::collections::HashMap;
+
+    let mut conns: HashMap<String, MockProviderConn> = HashMap::new();
+    for _ in 0..2 {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        let (name, features) = match cmd.parse_provider_request().unwrap() {
+            ProviderRequest::Hello {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                name,
+                role,
+                features,
+            } => {
+                assert!(matches!(role, None | Some(ProviderRole::Capture)));
+                assert!(features.iter().any(|f| f == FEATURE_VISUALIZATION));
+                assert!(features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT));
+                assert!(features.iter().any(|f| f == FEATURE_END_INTENT));
+                assert!(features.iter().any(|f| f == FEATURE_CONTEXT));
+                (name, features)
+            }
+            other => panic!("expected hello, got {other:?}"),
+        };
+        let bytes = encode_ok(
+            cmd.id,
+            &HelloReply {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                features: features.clone(),
+                security_levels: Some(vec!["online".into(), "offline".into()]),
+            },
+        )
+        .unwrap();
+        stream.write_all(&bytes).unwrap();
+        stream.flush().unwrap();
+        conns.insert(name, (stream, reader, features));
+    }
+    let wispr = conns
+        .remove("Wispr Flow")
+        .expect("expected Wispr Flow connection");
+    let local = conns
+        .remove("Wispr Flow Local")
+        .expect("expected Wispr Flow Local connection");
+    (wispr, local)
+}
+
+#[cfg(unix)]
 #[test]
 fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_closed() {
     use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
     use dictation_api::{
-        ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest,
-        ProviderRole, SessionPhase, Transport, FEATURE_CONTEXT, FEATURE_END_INTENT,
-        FEATURE_LIVE_TRANSCRIPT, FEATURE_VISUALIZATION, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+        ApplicationInfo, BeginReply, EmptyOk, Endpoint, ProviderEvent, ProviderRequest,
+        SessionPhase, Transport, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     };
     use std::os::unix::net::UnixListener;
 
@@ -654,53 +723,17 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
 
     let (broker_done_tx, broker_done_rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        // 1. Handshake both persistent Provider connections ("Wispr Flow" + "Wispr Flow Local").
+        let ((mut wispr_stream, mut wispr_reader, wispr_features), (mut local_stream, mut local_reader, local_features)) =
+            accept_dual_providers(&listener);
         let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
             s.write_all(bytes).unwrap();
             s.flush().unwrap();
         };
 
-        // 1. Handshake: hello(0, 1) with ["visualization", "end_intent", "context"].
-        let frame = read_frame(&mut reader).unwrap().unwrap();
-        let cmd = parse_raw_command(&frame).unwrap();
-        let features = match cmd.parse_provider_request().unwrap() {
-            ProviderRequest::Hello {
-                major: PROTOCOL_MAJOR,
-                minor: PROTOCOL_MINOR,
-                name,
-                role,
-                features,
-            } => {
-                assert_eq!(name, "Wispr Flow");
-                assert!(matches!(role, None | Some(ProviderRole::Capture)));
-                assert!(features.iter().any(|f| f == FEATURE_VISUALIZATION));
-                assert!(features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT));
-                assert!(features.iter().any(|f| f == FEATURE_END_INTENT));
-                assert!(features.iter().any(|f| f == FEATURE_CONTEXT));
-                features
-            }
-            other => panic!("expected hello, got {other:?}"),
-        };
+        // 2. Consumer-initiated start_session on "Wispr Flow Local" (hands-free local capture).
         send(
-            &mut stream,
-            &encode_ok(
-                cmd.id,
-                &HelloReply {
-                    major: PROTOCOL_MAJOR,
-                    minor: PROTOCOL_MINOR,
-                    features: features.clone(),
-                },
-            )
-            .unwrap(),
-        );
-
-        // 2. Consumer-initiated start_session (hands-free local capture).
-        send(
-            &mut stream,
+            &mut local_stream,
             &encode_event(&ProviderEvent::StartSession {
                 session: "s-consumer-start".into(),
                 captured: true,
@@ -710,11 +743,12 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                     icon_png: Some(test_png_icon_b64([255, 0, 0, 255])),
                 }),
                 context: None,
-                features: features.clone(),
+                features: local_features.clone(),
+                reason: None,
             })
             .unwrap(),
         );
-        let frame = read_frame(&mut reader).unwrap().unwrap();
+        let frame = read_frame(&mut local_reader).unwrap().unwrap();
         let cmd = parse_raw_command(&frame).unwrap();
         assert!(matches!(
             cmd.parse_provider_request().unwrap(),
@@ -724,25 +758,26 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                 ..
             } if session == "s-consumer-start"
         ));
-        send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+        send(&mut local_stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
 
         // Second start_session while busy MUST be rejected with accepted: false.
         send(
-            &mut stream,
+            &mut local_stream,
             &encode_event(&ProviderEvent::StartSession {
                 session: "s-busy".into(),
                 captured: true,
                 target: None,
                 context: None,
-                features: features.clone(),
+                features: local_features.clone(),
+                reason: None,
             })
             .unwrap(),
         );
         loop {
-            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let frame = read_frame(&mut local_reader).unwrap().unwrap();
             let cmd = parse_raw_command(&frame).unwrap();
             let req = cmd.parse_provider_request().unwrap();
-            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            send(&mut local_stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
             if let ProviderRequest::StartResult {
                 session, accepted, ..
             } = req
@@ -756,7 +791,7 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
         // Send end_requested for the hands-free session -> daemon MUST accept resolve_end,
         // stop capture, transcribe, and complete with "local words".
         send(
-            &mut stream,
+            &mut local_stream,
             &encode_event(&ProviderEvent::EndRequested {
                 session: "s-consumer-start".into(),
                 request_id: 1,
@@ -767,10 +802,10 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
         let mut saw_processing_status = false;
         let mut saw_live_transcript = false;
         loop {
-            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let frame = read_frame(&mut local_reader).unwrap().unwrap();
             let cmd = parse_raw_command(&frame).unwrap();
             let req = cmd.parse_provider_request().unwrap();
-            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            send(&mut local_stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
             match req {
                 ProviderRequest::ResolveEnd {
                     session,
@@ -807,7 +842,7 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                     assert_eq!(transcript.text, "local words");
                     assert!(!transcript.submit);
                     send(
-                        &mut stream,
+                        &mut local_stream,
                         &encode_event(&ProviderEvent::Finished {
                             session,
                             applied: true,
@@ -822,21 +857,21 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
             }
         }
 
-        // 3. Provider-initiated PTT cloud dictation: end_requested MUST be rejected
+        // 3. Provider-initiated PTT cloud dictation on "Wispr Flow": end_requested MUST be rejected
         //    with user_continuing, retryWaiting(offline) emits ProviderStatus, and
         //    empty text with submit=true calls complete({ text: "", submit: true })!
         let sid = loop {
-            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let frame = read_frame(&mut wispr_reader).unwrap().unwrap();
             let cmd = parse_raw_command(&frame).unwrap();
             match cmd.parse_provider_request().unwrap() {
                 ProviderRequest::Begin => {
                     let sid = "s-ptt-cloud".to_string();
                     send(
-                        &mut stream,
+                        &mut wispr_stream,
                         &encode_ok(cmd.id, &BeginReply { session: sid.clone() }).unwrap(),
                     );
                     send(
-                        &mut stream,
+                        &mut wispr_stream,
                         &encode_event(&ProviderEvent::TargetUpdated {
                             session: sid.clone(),
                             captured: true,
@@ -846,18 +881,18 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                                 icon_png: Some(test_png_icon_b64([0, 255, 0, 255])),
                             }),
                             context: None,
-                            features: features.clone(),
+                            features: wispr_features.clone(),
                         })
                         .unwrap(),
                     );
                     break sid;
                 }
-                _ => send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap()),
+                _ => send(&mut wispr_stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap()),
             }
         };
 
         send(
-            &mut stream,
+            &mut wispr_stream,
             &encode_event(&ProviderEvent::EndRequested {
                 session: sid.clone(),
                 request_id: 1,
@@ -865,10 +900,10 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
             .unwrap(),
         );
         loop {
-            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let frame = read_frame(&mut wispr_reader).unwrap().unwrap();
             let cmd = parse_raw_command(&frame).unwrap();
             let req = cmd.parse_provider_request().unwrap();
-            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            send(&mut wispr_stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
             if let ProviderRequest::ResolveEnd {
                 session,
                 request_id: 1,
@@ -888,10 +923,10 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
 
         let mut saw_offline_retry = false;
         loop {
-            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let frame = read_frame(&mut wispr_reader).unwrap().unwrap();
             let cmd = parse_raw_command(&frame).unwrap();
             let req = cmd.parse_provider_request().unwrap();
-            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            send(&mut wispr_stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
             match req {
                 ProviderRequest::Status { session, status }
                     if session == sid
@@ -912,7 +947,7 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                     assert_eq!(transcript.text, "");
                     assert!(transcript.submit, "empty transcript with submit=true is valid");
                     send(
-                        &mut stream,
+                        &mut wispr_stream,
                         &encode_event(&ProviderEvent::Finished {
                             session,
                             applied: true,
@@ -928,17 +963,17 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
         }
         // 4. Fail-closed finished(applied: false) -> cloudDelivery { applied: false, fallback: false }.
         let fail_sid = loop {
-            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let frame = read_frame(&mut wispr_reader).unwrap().unwrap();
             let cmd = parse_raw_command(&frame).unwrap();
             match cmd.parse_provider_request().unwrap() {
                 ProviderRequest::Begin => {
                     let sid = "s-fail-closed".to_string();
                     send(
-                        &mut stream,
+                        &mut wispr_stream,
                         &encode_ok(cmd.id, &BeginReply { session: sid.clone() }).unwrap(),
                     );
                     send(
-                        &mut stream,
+                        &mut wispr_stream,
                         &encode_event(&ProviderEvent::TargetUpdated {
                             session: sid.clone(),
                             captured: true,
@@ -948,23 +983,23 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                                 icon_png: None,
                             }),
                             context: None,
-                            features: features.clone(),
+                            features: wispr_features.clone(),
                         })
                         .unwrap(),
                     );
                     break sid;
                 }
-                _ => send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap()),
+                _ => send(&mut wispr_stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap()),
             }
         };
         loop {
-            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let frame = read_frame(&mut wispr_reader).unwrap().unwrap();
             let cmd = parse_raw_command(&frame).unwrap();
             let req = cmd.parse_provider_request().unwrap();
-            send(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            send(&mut wispr_stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
             if matches!(req, ProviderRequest::Complete { ref session, post_process: Some(false), .. } if session == &fail_sid) {
                 send(
-                    &mut stream,
+                    &mut wispr_stream,
                     &encode_event(&ProviderEvent::Finished {
                         session: fail_sid,
                         applied: false,
@@ -976,6 +1011,7 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
                 break;
             }
         }
+        let _ = (&local_stream, &local_reader);
         let _ = broker_done_tx.send("all-done");
     });
 
@@ -1040,11 +1076,11 @@ fn ddp01_daemon_handles_start_session_end_intent_status_submit_only_and_fail_clo
 fn ddp01_local_dictation_streams_live_transcripts_while_capturing() {
     use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
     use dictation_api::{
-        ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest,
-        Transport, FEATURE_LIVE_TRANSCRIPT, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+        ApplicationInfo, BeginReply, EmptyOk, Endpoint, ProviderEvent, ProviderRequest, Transport,
+        FEATURE_LIVE_TRANSCRIPT, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     };
-    use std::os::unix::net::UnixListener;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
 
     let home = tempfile::tempdir().unwrap();
     let sock = home.path().join("provider.sock");
@@ -1065,40 +1101,14 @@ fn ddp01_local_dictation_streams_live_transcripts_while_capturing() {
 
     let (preview_tx, preview_rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        // 1. Handshake both persistent Provider connections.
+        let (_wispr, (mut stream, mut reader, _features)) = accept_dual_providers(&listener);
         let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
             s.write_all(bytes).unwrap();
             s.flush().unwrap();
         };
 
-        // 1. Handshake.
-        let frame = read_frame(&mut reader).unwrap().unwrap();
-        let cmd = parse_raw_command(&frame).unwrap();
-        let features = match cmd.parse_provider_request().unwrap() {
-            ProviderRequest::Hello { features, .. } => {
-                assert!(features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT));
-                features
-            }
-            other => panic!("expected hello, got {other:?}"),
-        };
-        send(
-            &mut stream,
-            &encode_ok(
-                cmd.id,
-                &HelloReply {
-                    major: PROTOCOL_MAJOR,
-                    minor: PROTOCOL_MINOR,
-                    features: features.clone(),
-                },
-            )
-            .unwrap(),
-        );
-
-        // 2. Provider begin -> Broker accepts with live_transcript.
+        // 2. Provider begin on "Wispr Flow Local" -> Broker accepts with live_transcript.
         let frame = read_frame(&mut reader).unwrap().unwrap();
         let cmd = parse_raw_command(&frame).unwrap();
         assert!(matches!(
@@ -1223,8 +1233,8 @@ fn ddp01_local_dictation_streams_live_transcripts_while_capturing() {
 fn ddp01_uncaptured_local_uses_processor_refined_transcript_and_submit() {
     use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
     use dictation_api::{
-        BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest, SessionPhase,
-        Transcript, Transport, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+        BeginReply, EmptyOk, Endpoint, ProviderEvent, ProviderRequest, SessionPhase, Transcript,
+        Transport, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     };
     use std::os::unix::net::UnixListener;
 
@@ -1246,34 +1256,11 @@ fn ddp01_uncaptured_local_uses_processor_refined_transcript_and_submit() {
     .unwrap();
 
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let (_wispr, (mut stream, mut reader, _features)) = accept_dual_providers(&listener);
         let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
             s.write_all(bytes).unwrap();
             s.flush().unwrap();
         };
-
-        let frame = read_frame(&mut reader).unwrap().unwrap();
-        let cmd = parse_raw_command(&frame).unwrap();
-        let features = match cmd.parse_provider_request().unwrap() {
-            ProviderRequest::Hello { features, .. } => features,
-            other => panic!("expected hello, got {other:?}"),
-        };
-        send(
-            &mut stream,
-            &encode_ok(
-                cmd.id,
-                &HelloReply {
-                    major: PROTOCOL_MAJOR,
-                    minor: PROTOCOL_MINOR,
-                    features,
-                },
-            )
-            .unwrap(),
-        );
 
         let frame = read_frame(&mut reader).unwrap().unwrap();
         let cmd = parse_raw_command(&frame).unwrap();
@@ -1376,8 +1363,8 @@ fn ddp01_uncaptured_local_uses_processor_refined_transcript_and_submit() {
 fn ddp01_visualization_levels_stay_unclipped_for_conversational_speech() {
     use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
     use dictation_api::{
-        ApplicationInfo, BeginReply, EmptyOk, Endpoint, HelloReply, ProviderEvent, ProviderRequest,
-        Transport, FEATURE_VISUALIZATION, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+        ApplicationInfo, BeginReply, EmptyOk, Endpoint, ProviderEvent, ProviderRequest, Transport,
+        FEATURE_VISUALIZATION, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     };
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -1423,34 +1410,11 @@ fn ddp01_visualization_levels_stay_unclipped_for_conversational_speech() {
 
     let (got_speech_tx, got_speech_rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let (_wispr, (mut stream, mut reader, _features)) = accept_dual_providers(&listener);
         let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
             s.write_all(bytes).unwrap();
             s.flush().unwrap();
         };
-
-        let frame = read_frame(&mut reader).unwrap().unwrap();
-        let cmd = parse_raw_command(&frame).unwrap();
-        let features = match cmd.parse_provider_request().unwrap() {
-            ProviderRequest::Hello { features, .. } => features,
-            other => panic!("expected hello, got {other:?}"),
-        };
-        send(
-            &mut stream,
-            &encode_ok(
-                cmd.id,
-                &HelloReply {
-                    major: PROTOCOL_MAJOR,
-                    minor: PROTOCOL_MINOR,
-                    features,
-                },
-            )
-            .unwrap(),
-        );
 
         let frame = read_frame(&mut reader).unwrap().unwrap();
         let cmd = parse_raw_command(&frame).unwrap();
@@ -1527,6 +1491,338 @@ fn ddp01_visualization_levels_stay_unclipped_for_conversational_speech() {
         .recv_timeout(Duration::from_secs(5))
         .expect("speech visualization frame");
     daemon.send(r#"{"op":"dictateCancel"}"#);
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ddp01_security_switch_handles_reverse_ordering_early_release_and_idle_switch() {
+    use dictation_api::wire::{encode_event, encode_ok, parse_raw_command, read_frame};
+    use dictation_api::{
+        ended_codes, start_reasons, BeginReply, EmptyOk, Endpoint, ProviderEvent, ProviderRequest,
+        Transport, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::tempdir().unwrap();
+    let sock = home.path().join("provider.sock");
+    let endpoint = home.path().join("endpoint.json");
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::fs::write(
+        &endpoint,
+        serde_json::to_vec(&Endpoint {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+            transport: Transport::Unix,
+            consumer: None,
+            provider: Some(sock.to_string_lossy().into_owned()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (stage_tx, stage_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let ((mut wispr_s, mut wispr_r, _), (mut local_s, mut local_r, _)) =
+            accept_dual_providers(&listener);
+        let send = |s: &mut std::os::unix::net::UnixStream, bytes: &[u8]| {
+            s.write_all(bytes).unwrap();
+            s.flush().unwrap();
+        };
+
+        // --- Case A (Ordering 2): StartSession(Local, security_switch) arrives BEFORE
+        //     Ended(insufficient_security) on Wispr. Must switch once, suppress the late
+        //     rejection, and play warn.wav ONCE! ---
+        let frame = read_frame(&mut wispr_r).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        assert!(matches!(
+            cmd.parse_provider_request().unwrap(),
+            ProviderRequest::Begin
+        ));
+        send(
+            &mut wispr_s,
+            &encode_ok(cmd.id, &BeginReply { session: "s-rev-w".into() }).unwrap(),
+        );
+        // Send StartSession on Local FIRST!
+        send(
+            &mut local_s,
+            &encode_event(&ProviderEvent::StartSession {
+                session: "s-rev-l".into(),
+                captured: false,
+                target: None,
+                context: None,
+                features: Vec::new(),
+                reason: Some(start_reasons::SECURITY_SWITCH.into()),
+            })
+            .unwrap(),
+        );
+        let frame = read_frame(&mut local_r).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        assert!(matches!(
+            cmd.parse_provider_request().unwrap(),
+            ProviderRequest::StartResult {
+                session,
+                accepted: true,
+                ..
+            } if session == "s-rev-l"
+        ));
+        send(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+        send(
+            &mut local_s,
+            &encode_event(&ProviderEvent::TargetUpdated {
+                session: "s-rev-l".into(),
+                captured: true,
+                target: None,
+                context: None,
+                features: Vec::new(),
+            })
+            .unwrap(),
+        );
+        // Now send the delayed Ended(insufficient_security) on Wispr -> MUST be suppressed.
+        send(
+            &mut wispr_s,
+            &encode_event(&ProviderEvent::Ended {
+                session: "s-rev-w".into(),
+                code: ended_codes::INSUFFICIENT_SECURITY.into(),
+                message: Some("late reject".into()),
+            })
+            .unwrap(),
+        );
+        // Drain Cancel if sent on Wispr (it was already ended on broker side, so may or may not arrive).
+        stage_tx.send("rev-ready").unwrap();
+        loop {
+            let frame = read_frame(&mut local_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            if let ProviderRequest::Complete {
+                session,
+                transcript,
+                ..
+            } = req
+            {
+                assert_eq!(session, "s-rev-l");
+                assert_eq!(transcript.text, "local words");
+                send(
+                    &mut local_s,
+                    &encode_event(&ProviderEvent::Finished {
+                        session,
+                        applied: true,
+                        transcript: None,
+                        message: None,
+                    })
+                    .unwrap(),
+                );
+                break;
+            }
+        }
+
+        // --- Case B (Ordering 3 with handoff.ended == true): Wispr gets rejected,
+        //     user releases PTT during handoff window, THEN StartSession(security_switch)
+        //     arrives and still transcribes buffered PCM! ---
+        let frame = loop {
+            let frame = read_frame(&mut wispr_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            if matches!(cmd.parse_provider_request().unwrap(), ProviderRequest::Begin) {
+                break cmd;
+            }
+            send(&mut wispr_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+        };
+        send(
+            &mut wispr_s,
+            &encode_ok(frame.id, &BeginReply { session: "s-end-w".into() }).unwrap(),
+        );
+        send(
+            &mut wispr_s,
+            &encode_event(&ProviderEvent::Ended {
+                session: "s-end-w".into(),
+                code: ended_codes::INSUFFICIENT_SECURITY.into(),
+                message: Some("early release reject".into()),
+            })
+            .unwrap(),
+        );
+        stage_tx.send("handoff-rejected").unwrap();
+        // Wait until test has sent dictateEnd while handoff is pending!
+        gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        send(
+            &mut local_s,
+            &encode_event(&ProviderEvent::StartSession {
+                session: "s-end-l".into(),
+                captured: false,
+                target: None,
+                context: None,
+                features: Vec::new(),
+                reason: Some(start_reasons::SECURITY_SWITCH.into()),
+            })
+            .unwrap(),
+        );
+        let frame = read_frame(&mut local_r).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        assert!(matches!(
+            cmd.parse_provider_request().unwrap(),
+            ProviderRequest::StartResult {
+                session,
+                accepted: true,
+                ..
+            } if session == "s-end-l"
+        ));
+        send(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+        send(
+            &mut local_s,
+            &encode_event(&ProviderEvent::TargetUpdated {
+                session: "s-end-l".into(),
+                captured: true,
+                target: None,
+                context: None,
+                features: Vec::new(),
+            })
+            .unwrap(),
+        );
+        loop {
+            let frame = read_frame(&mut local_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            if let ProviderRequest::Complete {
+                session,
+                transcript,
+                ..
+            } = req
+            {
+                assert_eq!(session, "s-end-l");
+                assert_eq!(transcript.text, "local words");
+                send(
+                    &mut local_s,
+                    &encode_event(&ProviderEvent::Finished {
+                        session,
+                        applied: true,
+                        transcript: None,
+                        message: None,
+                    })
+                    .unwrap(),
+                );
+                break;
+            }
+        }
+
+        // --- Case C (Ordering 4): Idle StartSession(Local, security_switch) plays
+        //     warn.wav ONCE without playing local-start.wav, and completes cleanly. ---
+        gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        send(
+            &mut local_s,
+            &encode_event(&ProviderEvent::StartSession {
+                session: "s-idle-l".into(),
+                captured: true,
+                target: None,
+                context: None,
+                features: Vec::new(),
+                reason: Some(start_reasons::SECURITY_SWITCH.into()),
+            })
+            .unwrap(),
+        );
+        let frame = read_frame(&mut local_r).unwrap().unwrap();
+        let cmd = parse_raw_command(&frame).unwrap();
+        assert!(matches!(
+            cmd.parse_provider_request().unwrap(),
+            ProviderRequest::StartResult {
+                session,
+                accepted: true,
+                ..
+            } if session == "s-idle-l"
+        ));
+        send(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+        stage_tx.send("idle-started").unwrap();
+        loop {
+            let frame = read_frame(&mut local_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let req = cmd.parse_provider_request().unwrap();
+            send(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            if let ProviderRequest::Complete {
+                session,
+                transcript,
+                ..
+            } = req
+            {
+                assert_eq!(session, "s-idle-l");
+                assert_eq!(transcript.text, "local words");
+                send(
+                    &mut local_s,
+                    &encode_event(&ProviderEvent::Finished {
+                        session,
+                        applied: true,
+                        transcript: None,
+                        message: None,
+                    })
+                    .unwrap(),
+                );
+                break;
+            }
+        }
+        let _ = (&wispr_s, &wispr_r);
+    });
+
+    let (model_dir, asr_config, _) = working_asr_config();
+    let (_tone_dir, capture_cmd) = streaming_tone_capture(model_dir.path(), 16_000);
+    let (player_cmd, sound_log) = sound_logger(model_dir.path());
+    let mut daemon = Daemon::start_with_env(
+        &capture_cmd,
+        &[
+            "--asr-config",
+            &asr_config,
+            "--player-cmd",
+            &player_cmd,
+            "--local-start-sound",
+            "local-start.wav",
+            "--security-warning-sound",
+            "warn.wav",
+        ],
+        &[("DICTATION_API_HOME", home.path().to_str().unwrap())],
+    );
+
+    // Case A: Reverse ordering
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+    assert_eq!(stage_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "rev-ready");
+    std::thread::sleep(Duration::from_millis(80));
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    assert_eq!(daemon.until("transcript")["text"], "local words");
+    wait_for_sounds(&sound_log, "warn.wav\n", Duration::from_secs(2));
+    daemon.send(r#"{"op":"cloudState","value":"dismissed"}"#);
+
+    // Case B: Early release during SecurityHandoff
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+    assert_eq!(
+        stage_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "handoff-rejected"
+    );
+    wait_for_sounds(&sound_log, "warn.wav\nwarn.wav\n", Duration::from_secs(2));
+    std::thread::sleep(Duration::from_millis(80));
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    std::thread::sleep(Duration::from_millis(40));
+    gate_tx.send(()).unwrap();
+    assert_eq!(daemon.until("transcript")["text"], "local words");
+    daemon.send(r#"{"op":"cloudState","value":"dismissed"}"#);
+
+    // Case C: Idle security_switch
+    gate_tx.send(()).unwrap();
+    assert_eq!(
+        stage_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "idle-started"
+    );
+    wait_for_sounds(
+        &sound_log,
+        "warn.wav\nwarn.wav\nwarn.wav\n",
+        Duration::from_secs(2),
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    assert_eq!(daemon.until("transcript")["text"], "local words");
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        std::fs::read_to_string(&sound_log).unwrap_or_default(),
+        "warn.wav\nwarn.wav\nwarn.wav\n",
+        "each security switch must play warn.wav exactly once and never local-start.wav"
+    );
     server.join().unwrap();
 }
 
@@ -2176,6 +2472,485 @@ fn broker_routes_to_the_original_app_and_falls_back_only_on_decline() {
     );
 }
 
+#[cfg(unix)]
+struct IsolatedBroker {
+    home: tempfile::TempDir,
+    endpoint: std::path::PathBuf,
+    control: std::path::PathBuf,
+    child: Child,
+}
+
+#[cfg(unix)]
+impl IsolatedBroker {
+    fn spawn() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let control = home.path().join("control.sock");
+        let child = Command::new(std::env::var_os("DICTATION_BROKER_EXE").expect("broker executable"))
+            .arg("run")
+            .env("DICTATION_API_HOME", home.path())
+            .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
+            .env("DICTATION_API_NO_DBUS", "1")
+            .env("DICTATION_BROKER_TEST_CONTROL_SOCK", &control)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let endpoint = home.path().join("endpoint.json");
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !endpoint.exists() || !control.exists() {
+            assert!(std::time::Instant::now() < until, "broker startup");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self {
+            home,
+            endpoint,
+            control,
+            child,
+        }
+    }
+
+    fn control(&self, req: &Value) {
+        use std::os::unix::net::UnixStream;
+        let mut stream = UnixStream::connect(&self.control).unwrap();
+        writeln!(stream, "{req}").unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let val: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(val["ok"], true, "broker control {req} failed: {val}");
+    }
+
+    fn focus(&self, pid: u32, app: &str) {
+        self.control(&serde_json::json!({ "op": "focus", "pid": pid, "app": app }));
+    }
+
+    fn set_provider_security(&self, provider: &str, security: &str) {
+        self.control(&serde_json::json!({
+            "op": "set_provider_security",
+            "provider": provider,
+            "security": security,
+        }));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for IsolatedBroker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn sound_logger(dir: &std::path::Path) -> (String, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = dir.join("sounds.log");
+    let player = dir.join("player.sh");
+    std::fs::write(
+        &player,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (player.to_string_lossy().into_owned(), log)
+}
+
+#[cfg(unix)]
+fn streaming_tone_capture(dir: &std::path::Path, samples: usize) -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let (tone_dir, tone_path, _) = tone_file(samples);
+    let script = dir.join("capture-stream.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ncat '{tone_path}'\nexec sleep 30\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (tone_dir, script.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
+fn wait_for_sounds(log: &std::path::Path, expected: &str, timeout: Duration) {
+    let until = std::time::Instant::now() + timeout;
+    loop {
+        let got = std::fs::read_to_string(log).unwrap_or_default();
+        if got == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "expected sound log {expected:?}, got {got:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires DICTATION_BROKER_EXE"]
+fn broker_proactive_security_reject_switches_wispr_to_local_zero_drop() {
+    use dictation_api::{ApplicationInfo, Consumer, ConsumerEvent, CORE_FEATURES};
+
+    let broker = IsolatedBroker::spawn();
+    broker.set_provider_security("Wispr Flow", "online");
+    broker.set_provider_security("Wispr Flow Local", "offline");
+
+    let all_features: Vec<String> = CORE_FEATURES.iter().map(|s| (*s).to_string()).collect();
+    let secure_app = Consumer::connect_with_security(
+        ApplicationInfo {
+            id: "org.test.vault".into(),
+            name: "Vault".into(),
+            icon_png: None,
+        },
+        all_features,
+        Some("offline".into()),
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+    broker.focus(std::process::id(), "vault");
+
+    let (model_dir, asr_config, _) = working_asr_config();
+    let (_tone_dir, capture_cmd) = streaming_tone_capture(model_dir.path(), 16_000);
+    let (player_cmd, sound_log) = sound_logger(model_dir.path());
+
+    let mut daemon = Daemon::start_with_env(
+        &capture_cmd,
+        &[
+            "--asr-config",
+            &asr_config,
+            "--player-cmd",
+            &player_cmd,
+            "--local-start-sound",
+            "local-start.wav",
+            "--security-warning-sound",
+            "warn.wav",
+        ],
+        &[("DICTATION_API_HOME", broker.home.path().to_str().unwrap())],
+    );
+
+    // User triggers Wispr cloud PTT in a secure app -> Broker proactively rejects
+    // "Wispr Flow" and dispatches security_switch to "Wispr Flow Local".
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+
+    let switched_sid = loop {
+        match secure_app
+            .next_event(Duration::from_secs(5))
+            .unwrap()
+            .expect("offer from switched local provider")
+        {
+            ConsumerEvent::Status { .. } => continue,
+            ConsumerEvent::Offer {
+                session,
+                provider,
+                security_level,
+                ..
+            } => {
+                assert_eq!(provider, "Wispr Flow Local");
+                assert_eq!(security_level.as_deref(), Some("offline"));
+                break session;
+            }
+            other => panic!("expected Offer from Wispr Flow Local, got {other:?}"),
+        }
+    };
+
+    let snap = secure_app.accept(&switched_sid, None).unwrap();
+    assert_eq!(snap.provider, "Wispr Flow Local");
+    assert_eq!(snap.security_level.as_deref(), Some("offline"));
+
+    // Warning sound played ONCE; local-start.wav must NOT play during a security switch.
+    wait_for_sounds(&sound_log, "warn.wav\n", Duration::from_secs(2));
+
+    // PTT hold MUST still be active across the security switch.
+    let end_reply = secure_app.end(&switched_sid).unwrap();
+    assert!(!end_reply.accepted, "PTT hold must survive security_switch");
+    assert_eq!(end_reply.code.as_deref(), Some("user_continuing"));
+
+    // Releasing PTT ends the adopted local dictation and delivers the transcript.
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    loop {
+        match secure_app
+            .next_event(Duration::from_secs(5))
+            .unwrap()
+            .expect("transcript from local provider")
+        {
+            ConsumerEvent::Status { .. }
+            | ConsumerEvent::Visualization { .. }
+            | ConsumerEvent::LiveTranscript { .. } => continue,
+            ConsumerEvent::Transcript {
+                session,
+                transcript,
+            } => {
+                assert_eq!(session, switched_sid);
+                assert_eq!(transcript.text, "local words");
+                break;
+            }
+            other => panic!("expected Transcript, got {other:?}"),
+        }
+    }
+    secure_app.ack(&switched_sid, true, None).unwrap();
+
+    // Drain daemon events until final transcript: zero cloud chunks, zero fallback insert.
+    loop {
+        let ev = daemon.next();
+        match ev["op"].as_str() {
+            Some("chunk") => panic!("cloud chunk leaked during proactive security reject: {ev}"),
+            Some("insertTranscript") => {
+                panic!("captured secure dictation must not fall back to global typing: {ev}")
+            }
+            Some("transcript") => {
+                assert_eq!(ev["text"], "local words");
+                break;
+            }
+            _ => {}
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        std::fs::read_to_string(&sound_log).unwrap_or_default(),
+        "warn.wav\n",
+        "warning sound must be played exactly once"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires DICTATION_BROKER_EXE"]
+fn broker_reactive_decline_min_security_aborts_wispr_and_switches_to_local() {
+    use dictation_api::{ApplicationInfo, Consumer, ConsumerEvent, CORE_FEATURES};
+
+    let broker = IsolatedBroker::spawn();
+    broker.set_provider_security("Wispr Flow", "online");
+    broker.set_provider_security("Wispr Flow Local", "offline");
+
+    let all_features: Vec<String> = CORE_FEATURES.iter().map(|s| (*s).to_string()).collect();
+    // Consumer has no standing min_security; it reactively enforces "offline" on the Offer.
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.mixed".into(),
+            name: "Mixed App".into(),
+            icon_png: None,
+        },
+        all_features,
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+    broker.focus(std::process::id(), "mixed");
+
+    let (model_dir, asr_config, _) = working_asr_config();
+    let (_tone_dir, capture_cmd) = streaming_tone_capture(model_dir.path(), 16_000);
+    let (player_cmd, sound_log) = sound_logger(model_dir.path());
+
+    let mut daemon = Daemon::start_with_env(
+        &capture_cmd,
+        &[
+            "--asr-config",
+            &asr_config,
+            "--player-cmd",
+            &player_cmd,
+            "--local-start-sound",
+            "local-start.wav",
+            "--security-warning-sound",
+            "warn.wav",
+        ],
+        &[("DICTATION_API_HOME", broker.home.path().to_str().unwrap())],
+    );
+
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+
+    // First Offer arrives from "Wispr Flow" ("online"); Consumer declines requiring "offline".
+    let online_sid = loop {
+        match consumer
+            .next_event(Duration::from_secs(5))
+            .unwrap()
+            .expect("initial online offer")
+        {
+            ConsumerEvent::Status { .. } => continue,
+            ConsumerEvent::Offer {
+                session,
+                provider,
+                security_level,
+                ..
+            } => {
+                assert_eq!(provider, "Wispr Flow");
+                assert_eq!(security_level.as_deref(), Some("online"));
+                break session;
+            }
+            other => panic!("expected Offer from Wispr Flow, got {other:?}"),
+        }
+    };
+    consumer
+        .decline_with_security(&online_sid, Some("offline".into()))
+        .unwrap();
+
+    // Broker aborts "Wispr Flow" (Ended: insufficient_security) and switches to "Wispr Flow Local".
+    let local_sid = loop {
+        match consumer
+            .next_event(Duration::from_secs(5))
+            .unwrap()
+            .expect("switched offline offer")
+        {
+            ConsumerEvent::Status { .. } | ConsumerEvent::Ended { .. } => continue,
+            ConsumerEvent::Offer {
+                session,
+                provider,
+                security_level,
+                ..
+            } => {
+                assert_ne!(session, online_sid);
+                assert_eq!(provider, "Wispr Flow Local");
+                assert_eq!(security_level.as_deref(), Some("offline"));
+                break session;
+            }
+            other => panic!("expected switched Offer from Wispr Flow Local, got {other:?}"),
+        }
+    };
+
+    let snap = consumer.accept(&local_sid, None).unwrap();
+    assert_eq!(snap.provider, "Wispr Flow Local");
+    assert_eq!(snap.security_level.as_deref(), Some("offline"));
+
+    wait_for_sounds(&sound_log, "warn.wav\n", Duration::from_secs(2));
+
+    let end_reply = consumer.end(&local_sid).unwrap();
+    assert!(!end_reply.accepted, "PTT hold must survive reactive switch");
+    assert_eq!(end_reply.code.as_deref(), Some("user_continuing"));
+
+    daemon.send(r#"{"op":"dictateEnd"}"#);
+    loop {
+        match consumer
+            .next_event(Duration::from_secs(5))
+            .unwrap()
+            .expect("local transcript after reactive switch")
+        {
+            ConsumerEvent::Status { .. }
+            | ConsumerEvent::Visualization { .. }
+            | ConsumerEvent::LiveTranscript { .. } => continue,
+            ConsumerEvent::Transcript {
+                session,
+                transcript,
+            } => {
+                assert_eq!(session, local_sid);
+                assert_eq!(transcript.text, "local words");
+                break;
+            }
+            other => panic!("expected Transcript, got {other:?}"),
+        }
+    }
+    consumer.ack(&local_sid, true, None).unwrap();
+
+    loop {
+        let ev = daemon.next();
+        match ev["op"].as_str() {
+            Some("chunk") => panic!("cloud chunk leaked during reactive security decline: {ev}"),
+            Some("transcript") => {
+                assert_eq!(ev["text"], "local words");
+                break;
+            }
+            _ => {}
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        std::fs::read_to_string(&sound_log).unwrap_or_default(),
+        "warn.wav\n",
+        "warning sound must be played exactly once"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires DICTATION_BROKER_EXE"]
+fn broker_cloud_only_daemon_rejected_by_secure_consumer_cancels_cleanly() {
+    use dictation_api::{ApplicationInfo, Consumer, ConsumerEvent, CORE_FEATURES};
+
+    let broker = IsolatedBroker::spawn();
+    broker.set_provider_security("Wispr Flow", "online");
+
+    let all_features: Vec<String> = CORE_FEATURES.iter().map(|s| (*s).to_string()).collect();
+    let secure_app = Consumer::connect_with_security(
+        ApplicationInfo {
+            id: "org.test.vault".into(),
+            name: "Vault".into(),
+            icon_png: None,
+        },
+        all_features,
+        Some("offline".into()),
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+    broker.focus(std::process::id(), "vault");
+
+    let scratch = tempfile::tempdir().unwrap();
+    let (_tone_dir, capture_cmd) = streaming_tone_capture(scratch.path(), 16_000);
+    let (player_cmd, sound_log) = sound_logger(scratch.path());
+
+    // Cloud-only daemon: NO --asr-config, WITH --security-warning-sound.
+    let mut daemon = Daemon::start_with_env(
+        &capture_cmd,
+        &[
+            "--player-cmd",
+            &player_cmd,
+            "--security-warning-sound",
+            "warn.wav",
+        ],
+        &[("DICTATION_API_HOME", broker.home.path().to_str().unwrap())],
+    );
+
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+
+    let mut saw_cancel_click = false;
+    let mut saw_ptt_release = false;
+    while !(saw_cancel_click && saw_ptt_release) {
+        let ev = daemon.next();
+        match ev["op"].as_str() {
+            Some("chunk") => panic!("cloud chunk sent despite security rejection: {ev}"),
+            Some("click") if ev["action"] == "cancel" => saw_cancel_click = true,
+            Some("wisprKey") if ev["action"] == "ptt" && ev["down"] == false => {
+                saw_ptt_release = true;
+            }
+            _ => {}
+        }
+    }
+
+    // No Offer reached the secure Consumer, and warning sound played ONCE.
+    assert!(
+        secure_app
+            .next_event(Duration::from_millis(200))
+            .unwrap()
+            .is_none(),
+        "insecure provider must not be offered to secure consumer"
+    );
+    wait_for_sounds(&sound_log, "warn.wav\n", Duration::from_secs(2));
+
+    // Confirm the persistent "Wispr Flow" connection stayed alive after
+    // insufficient_security: lifting min_security lets the next dictation proceed.
+    secure_app.set_security(None).unwrap();
+    daemon.send(r#"{"op":"cloudState","value":"dismissed"}"#);
+    daemon.send(r#"{"op":"dictate","backend":"wispr"}"#);
+    match secure_app
+        .next_event(Duration::from_secs(5))
+        .unwrap()
+        .expect("offer after lifting security floor")
+    {
+        ConsumerEvent::Offer {
+            provider,
+            security_level,
+            ..
+        } => {
+            assert_eq!(provider, "Wispr Flow");
+            assert_eq!(security_level.as_deref(), Some("online"));
+        }
+        other => panic!("expected Offer from Wispr Flow, got {other:?}"),
+    }
+    daemon.send(r#"{"op":"dictateCancel"}"#);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        std::fs::read_to_string(&sound_log).unwrap_or_default(),
+        "warn.wav\n",
+        "warning sound must still have played only once"
+    );
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -2402,7 +3177,7 @@ fn wispr_key(action: &str, down: bool) -> Value {
 
 #[test]
 fn a_cancelled_dictation_for_wispr_clicks_its_cancel_then_lets_go() {
-    let mut d = Daemon::start("true");
+    let mut d = Daemon::start("sleep 30");
     d.send(r#"{"op":"dictate","backend":"wispr"}"#);
     assert_eq!(d.next_op("wisprKey"), wispr_key("ptt", true));
     d.send(r#"{"op":"dictateCancel"}"#);

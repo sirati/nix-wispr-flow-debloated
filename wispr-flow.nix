@@ -135,6 +135,10 @@ let
       "--max-dictation-seconds"
       (toString cfg.headless.maxDictationSeconds)
     ]
+    ++ lib.optionals (cfg.headless.securityWarningSound != null) [
+      "--security-warning-sound"
+      cfg.headless.securityWarningSound
+    ]
     ++ lib.optionals local.enable (
       lib.optionals (local.startSound != null) [
         "--local-start-sound"
@@ -315,6 +319,17 @@ in
           Fill of the flow bar wispr-headless draws, at rest and for Wispr's
           dictations. Wispr's own is black; another colour shows whether
           wispr-headless or Wispr's page draws the bar.
+        '';
+      };
+
+      securityWarningSound = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "${localSounds}/security-warning.wav";
+        defaultText = lib.literalMD "two-pulse warning tone (./wispr-headless/local-sounds.nix)";
+        description = ''
+          Played when the dictation broker rejects a dictation for insufficient
+          provider security or switches providers on a security boundary. Null:
+          silent.
         '';
       };
 

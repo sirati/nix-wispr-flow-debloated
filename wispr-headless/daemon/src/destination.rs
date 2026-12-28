@@ -1,12 +1,14 @@
 //! Persistent DDP 0.1 Provider client multiplexing concurrent dictation
-//! sessions over one Broker connection. Nothing here queries desktop focus;
+//! sessions over one or two Broker connections (`"Wispr Flow"` and, when local
+//! ASR is available, `"Wispr Flow Local"`). Nothing here queries desktop focus;
 //! blocking SDK calls stay off the microphone and UI threads, and audio levels
 //! are coalesced and throttled to <= 30 Hz.
+use crate::protocol::Backend;
 use dictation_api::{
-    ended_codes, status_states, DictationContext, Error as ApiClientError, LiveTranscript,
-    Provider, ProviderEvent, ProviderStatus, SessionPhase, Transcript, VisualizationFrame,
-    FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_LIVE_TRANSCRIPT, FEATURE_VISUALIZATION,
-    MAX_DIAGNOSTIC_MESSAGE_BYTES,
+    ended_codes, error_codes, status_states, DictationContext, Error as ApiClientError,
+    LiveTranscript, Provider, ProviderEvent, ProviderStatus, SessionPhase, Transcript,
+    VisualizationFrame, FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_LIVE_TRANSCRIPT,
+    FEATURE_VISUALIZATION, MAX_DIAGNOSTIC_MESSAGE_BYTES,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -53,6 +55,9 @@ const MAX_LIVE_REVISION: u64 = 9_007_199_254_740_991;
 
 const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(2);
+
+const PROVIDER_NAME_WISPR: &str = "Wispr Flow";
+const PROVIDER_NAME_LOCAL: &str = "Wispr Flow Local";
 
 fn provider_features() -> Vec<String> {
     vec![
@@ -106,6 +111,11 @@ pub enum BrokerEvent {
         code: String,
         message: Option<String>,
     },
+    SecurityRejected {
+        id: u64,
+        backend: Backend,
+        message: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -141,7 +151,9 @@ impl Drop for ManagerInner {
 /// Handle to a pending Broker `start_session` awaiting `start_result`.
 pub struct IncomingStart {
     pub id: u64,
+    pub backend: Backend,
     pub captured: bool,
+    pub reason: Option<String>,
     inner: Arc<ManagerInner>,
     level: Arc<LevelSlot>,
     icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
@@ -154,14 +166,19 @@ impl fmt::Debug for IncomingStart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IncomingStart")
             .field("id", &self.id)
+            .field("backend", &self.backend)
             .field("captured", &self.captured)
+            .field("reason", &self.reason)
             .finish()
     }
 }
 
 impl PartialEq for IncomingStart {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.captured == other.captured
+        self.id == other.id
+            && self.backend == other.backend
+            && self.captured == other.captured
+            && self.reason == other.reason
     }
 }
 
@@ -277,9 +294,10 @@ pub struct BrokerClient {
 }
 
 impl BrokerClient {
-    pub fn start(on_event: impl Fn(BrokerEvent) + Send + 'static) -> Self {
+    pub fn start(has_local: bool, on_event: impl Fn(BrokerEvent) + Send + 'static) -> Self {
         Self::start_with(
             None,
+            has_local,
             DEFAULT_RECONNECT_INITIAL,
             DEFAULT_RECONNECT_MAX,
             on_event,
@@ -288,6 +306,7 @@ impl BrokerClient {
 
     fn start_with(
         endpoint: Option<PathBuf>,
+        has_local: bool,
         backoff_initial: Duration,
         backoff_max: Duration,
         on_event: impl Fn(BrokerEvent) + Send + 'static,
@@ -301,6 +320,7 @@ impl BrokerClient {
             .spawn(move || {
                 let mut worker = Worker::new(
                     endpoint,
+                    has_local,
                     backoff_initial,
                     backoff_max,
                     worker_tx,
@@ -313,9 +333,9 @@ impl BrokerClient {
         Self { inner }
     }
 
-    /// Initiate a new Provider-triggered dictation session (`begin`).
-    /// Never blocks the microphone or UI thread.
-    pub fn begin(&self) -> Session {
+    /// Initiate a new Provider-triggered dictation session (`begin`) on the
+    /// Provider slot for `backend`. Never blocks the microphone or UI thread.
+    pub fn begin(&self, backend: Backend) -> Session {
         let id = NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed);
         let level = Arc::new(LevelSlot::default());
         let icon = Arc::new(Mutex::new(None));
@@ -323,6 +343,7 @@ impl BrokerClient {
         let live_enabled = Arc::new(AtomicBool::new(false));
         let _ = self.inner.tx.send(WorkerMsg::Begin {
             local_id: id,
+            backend,
             level: Arc::clone(&level),
             icon: Arc::clone(&icon),
             context: Arc::clone(&context),
@@ -513,6 +534,7 @@ impl Drop for Session {
 enum WorkerMsg {
     Begin {
         local_id: u64,
+        backend: Backend,
         level: Arc<LevelSlot>,
         icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
         context: Arc<Mutex<Option<DictationContext>>>,
@@ -554,10 +576,12 @@ enum WorkerMsg {
         message: Option<String>,
     },
     Inbound {
+        backend: Backend,
         conn_gen: u64,
         event: ProviderEvent,
     },
     TransportClosed {
+        backend: Backend,
         conn_gen: u64,
         error: String,
     },
@@ -581,6 +605,7 @@ enum RoutingState {
 }
 
 struct ManagedSession {
+    backend: Backend,
     broker_id: Option<String>,
     phase: ManagedPhase,
     routing: RoutingState,
@@ -622,24 +647,44 @@ impl ManagedSession {
     }
 }
 
+struct ProviderSlot {
+    name: &'static str,
+    provider: Option<Provider>,
+    conn_gen: u64,
+    backoff: Duration,
+    reconnect_at: Option<Instant>,
+    by_broker_id: HashMap<String, u64>,
+}
+
+impl ProviderSlot {
+    fn new(name: &'static str, backoff_initial: Duration) -> Self {
+        Self {
+            name,
+            provider: None,
+            conn_gen: 0,
+            backoff: backoff_initial,
+            reconnect_at: None,
+            by_broker_id: HashMap::new(),
+        }
+    }
+}
+
 struct Worker {
     endpoint: Option<PathBuf>,
     backoff_initial: Duration,
     backoff_max: Duration,
-    backoff: Duration,
-    reconnect_at: Option<Instant>,
-    provider: Option<Provider>,
-    conn_gen: u64,
+    wispr: ProviderSlot,
+    local: Option<ProviderSlot>,
     tx: mpsc::Sender<WorkerMsg>,
     weak_inner: std::sync::Weak<ManagerInner>,
     on_event: Box<dyn Fn(BrokerEvent) + Send>,
     sessions: HashMap<u64, ManagedSession>,
-    by_broker_id: HashMap<String, u64>,
 }
 
 impl Worker {
     fn new(
         endpoint: Option<PathBuf>,
+        has_local: bool,
         backoff_initial: Duration,
         backoff_max: Duration,
         tx: mpsc::Sender<WorkerMsg>,
@@ -650,39 +695,65 @@ impl Worker {
             endpoint,
             backoff_initial,
             backoff_max,
-            backoff: backoff_initial,
-            reconnect_at: None,
-            provider: None,
-            conn_gen: 0,
+            wispr: ProviderSlot::new(PROVIDER_NAME_WISPR, backoff_initial),
+            local: has_local.then(|| ProviderSlot::new(PROVIDER_NAME_LOCAL, backoff_initial)),
             tx,
             weak_inner,
             on_event,
             sessions: HashMap::new(),
-            by_broker_id: HashMap::new(),
         }
     }
 
-    fn try_connect(&mut self) -> bool {
-        if self.provider.is_some() {
+    fn slot(&self, backend: Backend) -> Option<&ProviderSlot> {
+        match backend {
+            Backend::Wispr => Some(&self.wispr),
+            Backend::Local => self.local.as_ref(),
+        }
+    }
+
+    fn slot_mut(&mut self, backend: Backend) -> Option<&mut ProviderSlot> {
+        match backend {
+            Backend::Wispr => Some(&mut self.wispr),
+            Backend::Local => self.local.as_mut(),
+        }
+    }
+
+    fn provider_for(&self, backend: Backend) -> Option<Provider> {
+        self.slot(backend).and_then(|s| s.provider.clone())
+    }
+
+    fn try_connect(&mut self, backend: Backend) -> bool {
+        let Some(slot) = self.slot(backend) else {
+            return false;
+        };
+        if slot.provider.is_some() {
             return true;
         }
-        match Provider::connect(
-            "Wispr Flow",
-            provider_features(),
-            self.endpoint.as_deref(),
-        ) {
+        let provider_name = slot.name;
+        let endpoint = self.endpoint.clone();
+        match Provider::connect(provider_name, provider_features(), endpoint.as_deref()) {
             Ok(provider) => {
-                self.conn_gen = self.conn_gen.wrapping_add(1);
-                let conn_gen = self.conn_gen;
-                let pump_provider = provider.clone();
+                let backoff_initial = self.backoff_initial;
                 let pump_tx = self.tx.clone();
+                let slot = self.slot_mut(backend).unwrap();
+                slot.conn_gen = slot.conn_gen.wrapping_add(1);
+                let conn_gen = slot.conn_gen;
+                let pump_provider = provider.clone();
+                let thread_name = match backend {
+                    Backend::Wispr => "dictation-broker-events-wispr",
+                    Backend::Local => "dictation-broker-events-local",
+                };
                 let _ = std::thread::Builder::new()
-                    .name("dictation-broker-events".into())
+                    .name(thread_name.into())
                     .spawn(move || loop {
                         match pump_provider.next_event(Duration::from_secs(60)) {
                             Ok(Some(event)) => {
                                 if pump_tx
-                                    .send(WorkerMsg::Inbound { conn_gen, event })
+                                    .send(WorkerMsg::Inbound {
+                                        backend,
+                                        conn_gen,
+                                        event,
+                                    })
                                     .is_err()
                                 {
                                     break;
@@ -691,6 +762,7 @@ impl Worker {
                             Ok(None) => {}
                             Err(err) => {
                                 let _ = pump_tx.send(WorkerMsg::TransportClosed {
+                                    backend,
                                     conn_gen,
                                     error: err.to_string(),
                                 });
@@ -698,26 +770,37 @@ impl Worker {
                             }
                         }
                     });
-                self.provider = Some(provider);
-                self.backoff = self.backoff_initial;
-                self.reconnect_at = None;
+                slot.provider = Some(provider);
+                slot.backoff = backoff_initial;
+                slot.reconnect_at = None;
                 true
             }
             Err(_) => {
-                self.reconnect_at = Some(Instant::now() + self.backoff);
-                self.backoff = (self.backoff * 2).min(self.backoff_max);
+                let backoff_max = self.backoff_max;
+                if let Some(slot) = self.slot_mut(backend) {
+                    slot.reconnect_at = Some(Instant::now() + slot.backoff);
+                    slot.backoff = (slot.backoff * 2).min(backoff_max);
+                }
                 false
             }
         }
     }
 
-    fn handle_disconnect(&mut self, reason: &str) {
-        if let Some(provider) = self.provider.take() {
+    fn handle_disconnect(&mut self, backend: Backend, reason: &str) {
+        let backoff_initial = self.backoff_initial;
+        let Some(slot) = self.slot_mut(backend) else {
+            return;
+        };
+        if let Some(provider) = slot.provider.take() {
             let _ = provider.close();
         }
         // Advance conn_gen so any buffered events from the old pump are ignored.
-        self.conn_gen = self.conn_gen.wrapping_add(1);
-        self.by_broker_id.clear();
+        slot.conn_gen = slot.conn_gen.wrapping_add(1);
+        slot.by_broker_id.clear();
+        if slot.reconnect_at.is_none() {
+            slot.backoff = backoff_initial;
+            slot.reconnect_at = Some(Instant::now() + backoff_initial);
+        }
 
         let err_msg = if reason.is_empty() {
             "dictation broker disconnected".to_string()
@@ -726,6 +809,9 @@ impl Worker {
         };
         let mut to_remove = Vec::new();
         for (&local_id, session) in &mut self.sessions {
+            if session.backend != backend {
+                continue;
+            }
             if session.broker_id.take().is_none() {
                 continue;
             }
@@ -753,14 +839,15 @@ impl Worker {
         for local_id in to_remove {
             self.sessions.remove(&local_id);
         }
-        if self.reconnect_at.is_none() {
-            self.backoff = self.backoff_initial;
-            self.reconnect_at = Some(Instant::now() + self.backoff_initial);
-        }
     }
 
     fn run(&mut self, rx: mpsc::Receiver<WorkerMsg>) {
-        self.try_connect();
+        // Connect Local first when enabled so Broker default capture selection
+        // prefers "Wispr Flow Local" when no min_security is specified.
+        if self.local.is_some() {
+            self.try_connect(Backend::Local);
+        }
+        self.try_connect(Backend::Wispr);
 
         loop {
             self.tick();
@@ -798,8 +885,15 @@ impl Worker {
     }
 
     fn shutdown(&mut self) {
-        if let Some(provider) = self.provider.take() {
+        if let Some(provider) = self.wispr.provider.take() {
             let _ = provider.close();
+        }
+        self.wispr.by_broker_id.clear();
+        if let Some(slot) = self.local.as_mut() {
+            if let Some(provider) = slot.provider.take() {
+                let _ = provider.close();
+            }
+            slot.by_broker_id.clear();
         }
         for (_, mut session) in self.sessions.drain() {
             session.live_enabled.store(false, Ordering::Release);
@@ -807,7 +901,6 @@ impl Worker {
                 let _ = reply.send(Err("dictation broker worker stopped".into()));
             }
         }
-        self.by_broker_id.clear();
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -819,9 +912,16 @@ impl Worker {
             });
         };
 
-        if self.provider.is_none() {
-            if let Some(at) = self.reconnect_at {
+        if self.wispr.provider.is_none() {
+            if let Some(at) = self.wispr.reconnect_at {
                 consider(at);
+            }
+        }
+        if let Some(slot) = self.local.as_ref() {
+            if slot.provider.is_none() {
+                if let Some(at) = slot.reconnect_at {
+                    consider(at);
+                }
             }
         }
 
@@ -852,21 +952,21 @@ impl Worker {
     fn tick(&mut self) {
         let now = Instant::now();
 
-        if self.provider.is_none()
-            && self.reconnect_at.is_some_and(|at| now >= at)
+        if self
+            .local
+            .as_ref()
+            .is_some_and(|s| s.provider.is_none() && s.reconnect_at.is_some_and(|at| now >= at))
         {
-            self.try_connect();
+            self.try_connect(Backend::Local);
+        }
+        if self.wispr.provider.is_none() && self.wispr.reconnect_at.is_some_and(|at| now >= at) {
+            self.try_connect(Backend::Wispr);
         }
 
         // Flush throttled visualization frames and per-session heartbeats.
-        if self.provider.is_some() {
-            let local_ids: Vec<u64> = self.sessions.keys().copied().collect();
-            for local_id in local_ids {
-                if self.provider.is_none() {
-                    break;
-                }
-                self.tick_session(local_id, now);
-            }
+        let local_ids: Vec<u64> = self.sessions.keys().copied().collect();
+        for local_id in local_ids {
+            self.tick_session(local_id, now);
         }
 
         // Check delivery safety timeouts.
@@ -881,7 +981,9 @@ impl Worker {
         for local_id in timed_out {
             if let Some(mut session) = self.sessions.remove(&local_id) {
                 if let Some(broker_id) = session.broker_id.take() {
-                    self.by_broker_id.remove(&broker_id);
+                    if let Some(slot) = self.slot_mut(session.backend) {
+                        slot.by_broker_id.remove(&broker_id);
+                    }
                 }
                 if let Some(reply) = session.delivery_reply.take() {
                     let result = if session.routing == RoutingState::Uncaptured {
@@ -896,7 +998,10 @@ impl Worker {
     }
 
     fn tick_session(&mut self, local_id: u64, now: Instant) {
-        let Some(provider) = self.provider.clone() else {
+        let Some(backend) = self.sessions.get(&local_id).map(|s| s.backend) else {
+            return;
+        };
+        let Some(provider) = self.provider_for(backend) else {
             return;
         };
 
@@ -947,11 +1052,11 @@ impl Worker {
                     }
                 }
                 Err(ApiClientError::Broker(err)) => {
-                    self.handle_session_api_error(local_id, &broker_id, &err);
+                    self.handle_session_api_error(local_id, backend, &broker_id, &err);
                     return;
                 }
                 Err(err) => {
-                    self.handle_disconnect(&err.to_string());
+                    self.handle_disconnect(backend, &err.to_string());
                     return;
                 }
             }
@@ -980,10 +1085,10 @@ impl Worker {
                     }
                 }
                 Err(ApiClientError::Broker(err)) => {
-                    self.handle_session_api_error(local_id, &broker_id, &err);
+                    self.handle_session_api_error(local_id, backend, &broker_id, &err);
                 }
                 Err(err) => {
-                    self.handle_disconnect(&err.to_string());
+                    self.handle_disconnect(backend, &err.to_string());
                 }
             }
         }
@@ -992,11 +1097,14 @@ impl Worker {
     fn handle_session_api_error(
         &mut self,
         local_id: u64,
+        backend: Backend,
         broker_id: &str,
         err: &dictation_api::ApiError,
     ) {
-        if err.code == dictation_api::error_codes::UNKNOWN_SESSION {
-            self.by_broker_id.remove(broker_id);
+        if err.code == error_codes::UNKNOWN_SESSION {
+            if let Some(slot) = self.slot_mut(backend) {
+                slot.by_broker_id.remove(broker_id);
+            }
             if let Some(session) = self.sessions.get_mut(&local_id) {
                 session.broker_id = None;
                 session.phase = ManagedPhase::Done;
@@ -1016,11 +1124,12 @@ impl Worker {
         match msg {
             WorkerMsg::Begin {
                 local_id,
+                backend,
                 level,
                 icon,
                 context,
                 live_enabled,
-            } => self.on_begin(local_id, level, icon, context, live_enabled),
+            } => self.on_begin(local_id, backend, level, icon, context, live_enabled),
             WorkerMsg::StartResult {
                 local_id,
                 accepted,
@@ -1066,14 +1175,28 @@ impl Worker {
                 code,
                 message,
             } => self.on_cancel(local_id, code, message),
-            WorkerMsg::Inbound { conn_gen, event } => {
-                if conn_gen == self.conn_gen && self.provider.is_some() {
-                    self.on_provider_event(event);
+            WorkerMsg::Inbound {
+                backend,
+                conn_gen,
+                event,
+            } => {
+                if self
+                    .slot(backend)
+                    .is_some_and(|s| s.conn_gen == conn_gen && s.provider.is_some())
+                {
+                    self.on_provider_event(backend, event);
                 }
             }
-            WorkerMsg::TransportClosed { conn_gen, error } => {
-                if conn_gen == self.conn_gen && self.provider.is_some() {
-                    self.handle_disconnect(&error);
+            WorkerMsg::TransportClosed {
+                backend,
+                conn_gen,
+                error,
+            } => {
+                if self
+                    .slot(backend)
+                    .is_some_and(|s| s.conn_gen == conn_gen && s.provider.is_some())
+                {
+                    self.handle_disconnect(backend, &error);
                 }
             }
             WorkerMsg::Shutdown => {}
@@ -1083,26 +1206,59 @@ impl Worker {
     fn on_begin(
         &mut self,
         local_id: u64,
+        backend: Backend,
         level: Arc<LevelSlot>,
         icon: Arc<Mutex<Option<Arc<crate::icon::Icon>>>>,
         context: Arc<Mutex<Option<DictationContext>>>,
         live_enabled: Arc<AtomicBool>,
     ) {
-        if self.provider.is_none() {
-            self.try_connect();
+        if self.slot(backend).is_none() {
+            // Requested Local slot when no local ASR is configured: fail gracefully.
+            self.sessions.insert(
+                local_id,
+                ManagedSession {
+                    backend,
+                    broker_id: None,
+                    phase: ManagedPhase::Done,
+                    routing: RoutingState::Uncaptured,
+                    active_features: Vec::new(),
+                    level,
+                    icon,
+                    context,
+                    live_enabled,
+                    live_revision: 0,
+                    latest_live: None,
+                    sent_live: None,
+                    last_activity: Instant::now(),
+                    last_viz: None,
+                    pending_level: None,
+                    delivery_reply: None,
+                    delivery_deadline: None,
+                    failed_closed_error: None,
+                },
+            );
+            (self.on_event)(BrokerEvent::Destination {
+                id: local_id,
+                icon: None,
+            });
+            return;
         }
-        let mut begin_result = self.provider.as_ref().map(|p| p.begin());
+        if self.provider_for(backend).is_none() {
+            self.try_connect(backend);
+        }
+        let mut begin_result = self.provider_for(backend).map(|p| p.begin());
 
         // If the persistent socket went stale right before begin, reconnect once and retry.
         if let Some(Err(ref err)) = begin_result {
             if !matches!(err, ApiClientError::Broker(_)) {
                 let is_timeout = matches!(err, ApiClientError::Timeout);
-                self.handle_disconnect(&err.to_string());
+                self.handle_disconnect(backend, &err.to_string());
                 if is_timeout {
                     // Uncertain whether the broker created & offered the session before timeout.
                     self.sessions.insert(
                         local_id,
                         ManagedSession {
+                            backend,
                             broker_id: None,
                             phase: ManagedPhase::Done,
                             routing: RoutingState::OfferPending,
@@ -1128,8 +1284,8 @@ impl Worker {
                     });
                     return;
                 }
-                if self.try_connect() {
-                    begin_result = self.provider.as_ref().map(|p| p.begin());
+                if self.try_connect(backend) {
+                    begin_result = self.provider_for(backend).map(|p| p.begin());
                 } else {
                     begin_result = None;
                 }
@@ -1138,10 +1294,13 @@ impl Worker {
 
         match begin_result {
             Some(Ok(broker_id)) => {
-                self.by_broker_id.insert(broker_id.clone(), local_id);
+                if let Some(slot) = self.slot_mut(backend) {
+                    slot.by_broker_id.insert(broker_id.clone(), local_id);
+                }
                 self.sessions.insert(
                     local_id,
                     ManagedSession {
+                        backend,
                         broker_id: Some(broker_id),
                         phase: ManagedPhase::Capturing,
                         routing: RoutingState::OfferPending,
@@ -1162,11 +1321,44 @@ impl Worker {
                     },
                 );
             }
+            Some(Err(ApiClientError::Broker(err)))
+                if err.code == error_codes::INSUFFICIENT_SECURITY =>
+            {
+                // Keep the Provider connection alive; fail closed and notify main loop.
+                let session = ManagedSession {
+                    backend,
+                    broker_id: None,
+                    phase: ManagedPhase::Done,
+                    routing: RoutingState::OfferPending,
+                    active_features: Vec::new(),
+                    level,
+                    icon,
+                    context,
+                    live_enabled,
+                    live_revision: 0,
+                    latest_live: None,
+                    sent_live: None,
+                    last_activity: Instant::now(),
+                    last_viz: None,
+                    pending_level: None,
+                    delivery_reply: None,
+                    delivery_deadline: None,
+                    failed_closed_error: Some(err.message.clone()),
+                };
+                session.sync_live_enabled();
+                self.sessions.insert(local_id, session);
+                (self.on_event)(BrokerEvent::SecurityRejected {
+                    id: local_id,
+                    backend,
+                    message: Some(err.message),
+                });
+            }
             Some(Err(ApiClientError::Broker(_))) | None => {
                 // Broker absent or rejected `begin`: no Consumer could have captured it.
                 self.sessions.insert(
                     local_id,
                     ManagedSession {
+                        backend,
                         broker_id: None,
                         phase: ManagedPhase::Done,
                         routing: RoutingState::Uncaptured,
@@ -1192,10 +1384,11 @@ impl Worker {
                 });
             }
             Some(Err(err)) => {
-                self.handle_disconnect(&err.to_string());
+                self.handle_disconnect(backend, &err.to_string());
                 self.sessions.insert(
                     local_id,
                     ManagedSession {
+                        backend,
                         broker_id: None,
                         phase: ManagedPhase::Done,
                         routing: RoutingState::Uncaptured,
@@ -1231,18 +1424,21 @@ impl Worker {
         reply: Option<mpsc::Sender<Result<(), String>>>,
     ) {
         let res = (|| {
-            let Some(provider) = self.provider.clone() else {
+            let (backend, broker_id) = {
+                let Some(session) = self.sessions.get(&local_id) else {
+                    return Err("session already ended".to_string());
+                };
+                let Some(broker_id) = session.broker_id.clone() else {
+                    return Err("session already ended".to_string());
+                };
+                if session.phase != ManagedPhase::Starting {
+                    return Err("session is not in starting phase".to_string());
+                }
+                (session.backend, broker_id)
+            };
+            let Some(provider) = self.provider_for(backend) else {
                 return Err("dictation broker disconnected".to_string());
             };
-            let Some(session) = self.sessions.get_mut(&local_id) else {
-                return Err("session already ended".to_string());
-            };
-            let Some(broker_id) = session.broker_id.clone() else {
-                return Err("session already ended".to_string());
-            };
-            if session.phase != ManagedPhase::Starting {
-                return Err("session is not in starting phase".to_string());
-            }
             let msg = if accepted {
                 None
             } else {
@@ -1251,25 +1447,33 @@ impl Worker {
             match provider.start_result(&broker_id, accepted, msg) {
                 Ok(()) => {
                     if accepted {
-                        session.phase = ManagedPhase::Capturing;
-                        session.last_activity = Instant::now();
-                        session.sync_live_enabled();
+                        if let Some(session) = self.sessions.get_mut(&local_id) {
+                            session.phase = ManagedPhase::Capturing;
+                            session.last_activity = Instant::now();
+                            session.sync_live_enabled();
+                        }
                     } else {
-                        session.live_enabled.store(false, Ordering::Release);
-                        self.by_broker_id.remove(&broker_id);
-                        self.sessions.remove(&local_id);
+                        if let Some(session) = self.sessions.remove(&local_id) {
+                            session.live_enabled.store(false, Ordering::Release);
+                        }
+                        if let Some(slot) = self.slot_mut(backend) {
+                            slot.by_broker_id.remove(&broker_id);
+                        }
                     }
                     Ok(())
                 }
                 Err(ApiClientError::Broker(err)) => {
-                    session.live_enabled.store(false, Ordering::Release);
-                    self.by_broker_id.remove(&broker_id);
-                    self.sessions.remove(&local_id);
+                    if let Some(session) = self.sessions.remove(&local_id) {
+                        session.live_enabled.store(false, Ordering::Release);
+                    }
+                    if let Some(slot) = self.slot_mut(backend) {
+                        slot.by_broker_id.remove(&broker_id);
+                    }
                     Err(err.to_string())
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    self.handle_disconnect(&msg);
+                    self.handle_disconnect(backend, &msg);
                     Err(msg)
                 }
             }
@@ -1303,7 +1507,10 @@ impl Worker {
     }
 
     fn flush_live_transcript(&mut self, local_id: u64) {
-        let Some(provider) = self.provider.clone() else {
+        let Some(backend) = self.sessions.get(&local_id).map(|s| s.backend) else {
+            return;
+        };
+        let Some(provider) = self.provider_for(backend) else {
             return;
         };
         let to_send = {
@@ -1353,16 +1560,19 @@ impl Worker {
                 }
             }
             Err(ApiClientError::Broker(err)) => {
-                self.handle_session_api_error(local_id, &broker_id, &err);
+                self.handle_session_api_error(local_id, backend, &broker_id, &err);
             }
             Err(err) => {
-                self.handle_disconnect(&err.to_string());
+                self.handle_disconnect(backend, &err.to_string());
             }
         }
     }
 
     fn on_status(&mut self, local_id: u64, mut status: ProviderStatus) {
-        let Some(provider) = self.provider.clone() else {
+        let Some(backend) = self.sessions.get(&local_id).map(|s| s.backend) else {
+            return;
+        };
+        let Some(provider) = self.provider_for(backend) else {
             return;
         };
         let broker_id = {
@@ -1399,10 +1609,10 @@ impl Worker {
                 }
             }
             Err(ApiClientError::Broker(err)) => {
-                self.handle_session_api_error(local_id, &broker_id, &err);
+                self.handle_session_api_error(local_id, backend, &broker_id, &err);
             }
             Err(err) => {
-                self.handle_disconnect(&err.to_string());
+                self.handle_disconnect(backend, &err.to_string());
             }
         }
     }
@@ -1417,18 +1627,21 @@ impl Worker {
         reply: mpsc::Sender<Result<(), String>>,
     ) {
         let res = (|| {
-            let Some(provider) = self.provider.clone() else {
+            let (backend, broker_id) = {
+                let Some(session) = self.sessions.get(&local_id) else {
+                    return Err("unknown session".to_string());
+                };
+                let Some(broker_id) = session.broker_id.clone() else {
+                    return Err("session has no active broker binding".to_string());
+                };
+                if session.phase != ManagedPhase::Capturing {
+                    return Err("session is not capturing".to_string());
+                }
+                (session.backend, broker_id)
+            };
+            let Some(provider) = self.provider_for(backend) else {
                 return Err("dictation broker disconnected".to_string());
             };
-            let Some(session) = self.sessions.get_mut(&local_id) else {
-                return Err("unknown session".to_string());
-            };
-            let Some(broker_id) = session.broker_id.clone() else {
-                return Err("session has no active broker binding".to_string());
-            };
-            if session.phase != ManagedPhase::Capturing {
-                return Err("session is not capturing".to_string());
-            }
             let sanitized_msg = if accepted {
                 None
             } else {
@@ -1438,18 +1651,20 @@ impl Worker {
             match provider.resolve_end(&broker_id, request_id, accepted, reject_code, sanitized_msg)
             {
                 Ok(()) => {
-                    session.last_activity = Instant::now();
-                    if accepted {
-                        session.phase = ManagedPhase::Processing;
-                        session.pending_level = None;
-                        session.sync_live_enabled();
+                    if let Some(session) = self.sessions.get_mut(&local_id) {
+                        session.last_activity = Instant::now();
+                        if accepted {
+                            session.phase = ManagedPhase::Processing;
+                            session.pending_level = None;
+                            session.sync_live_enabled();
+                        }
                     }
                     Ok(())
                 }
                 Err(ApiClientError::Broker(err)) => Err(err.to_string()),
                 Err(err) => {
                     let msg = err.to_string();
-                    self.handle_disconnect(&msg);
+                    self.handle_disconnect(backend, &msg);
                     Err(msg)
                 }
             }
@@ -1464,6 +1679,12 @@ impl Worker {
         post_process: bool,
         reply: mpsc::Sender<Delivery>,
     ) {
+        let Some(backend) = self.sessions.get(&local_id).map(|s| s.backend) else {
+            let _ = reply.send(Err("unknown dictation session".into()));
+            return;
+        };
+        let provider = self.provider_for(backend);
+
         let Some(session) = self.sessions.get_mut(&local_id) else {
             let _ = reply.send(Err("unknown dictation session".into()));
             return;
@@ -1480,7 +1701,7 @@ impl Worker {
         // Wispr Cloud), cancel it cleanly without sending private text through
         // the Broker. Also fall back immediately if no Broker session is bound.
         if session.routing == RoutingState::Uncaptured
-            && (!post_process || session.broker_id.is_none() || self.provider.is_none())
+            && (!post_process || session.broker_id.is_none() || provider.is_none())
         {
             session.live_enabled.store(false, Ordering::Release);
             let broker_id = session.broker_id.take();
@@ -1490,9 +1711,11 @@ impl Worker {
             );
             self.sessions.remove(&local_id);
             if let Some(broker_id) = broker_id {
-                self.by_broker_id.remove(&broker_id);
+                if let Some(slot) = self.slot_mut(backend) {
+                    slot.by_broker_id.remove(&broker_id);
+                }
                 if cancel_needed {
-                    if let Some(provider) = self.provider.as_ref() {
+                    if let Some(provider) = provider.as_ref() {
                         let _ = provider.cancel(&broker_id, None, None);
                     }
                 }
@@ -1501,7 +1724,7 @@ impl Worker {
             return;
         }
 
-        let Some(provider) = self.provider.clone() else {
+        let Some(provider) = provider else {
             session.live_enabled.store(false, Ordering::Release);
             self.sessions.remove(&local_id);
             let _ = reply.send(Err("dictation broker disconnected".into()));
@@ -1532,7 +1755,9 @@ impl Worker {
                 }
             }
             Err(ApiClientError::Broker(err)) => {
-                self.by_broker_id.remove(&broker_id);
+                if let Some(slot) = self.slot_mut(backend) {
+                    slot.by_broker_id.remove(&broker_id);
+                }
                 let uncaptured = self
                     .sessions
                     .remove(&local_id)
@@ -1547,7 +1772,7 @@ impl Worker {
                 if let Some(session) = self.sessions.get_mut(&local_id) {
                     session.delivery_reply = Some(reply);
                 }
-                self.handle_disconnect(&err.to_string());
+                self.handle_disconnect(backend, &err.to_string());
             }
         }
     }
@@ -1556,27 +1781,34 @@ impl Worker {
         let Some(session) = self.sessions.remove(&local_id) else {
             return;
         };
+        let backend = session.backend;
         session.live_enabled.store(false, Ordering::Release);
         let Some(broker_id) = session.broker_id else {
             return;
         };
-        self.by_broker_id.remove(&broker_id);
-        let Some(provider) = self.provider.clone() else {
+        if let Some(slot) = self.slot_mut(backend) {
+            slot.by_broker_id.remove(&broker_id);
+        }
+        let Some(provider) = self.provider_for(backend) else {
             return;
         };
         let sanitized_msg = message.map(|m| sanitize_diag(&m));
         match session.phase {
             ManagedPhase::Starting => {
-                let _ = provider.start_result(
+                if let Err(err) = provider.start_result(
                     &broker_id,
                     false,
                     sanitized_msg.or_else(|| Some("cancelled".into())),
-                );
+                ) {
+                    if !matches!(err, ApiClientError::Broker(_)) {
+                        self.handle_disconnect(backend, &err.to_string());
+                    }
+                }
             }
             ManagedPhase::Capturing | ManagedPhase::Processing => {
                 if let Err(err) = provider.cancel(&broker_id, code, sanitized_msg) {
                     if !matches!(err, ApiClientError::Broker(_)) {
-                        self.handle_disconnect(&err.to_string());
+                        self.handle_disconnect(backend, &err.to_string());
                     }
                 }
             }
@@ -1584,7 +1816,7 @@ impl Worker {
         }
     }
 
-    fn on_provider_event(&mut self, event: ProviderEvent) {
+    fn on_provider_event(&mut self, backend: Backend, event: ProviderEvent) {
         match event {
             ProviderEvent::StartSession {
                 session: broker_id,
@@ -1592,9 +1824,10 @@ impl Worker {
                 target,
                 context,
                 features,
+                reason,
             } => {
                 let Some(inner) = self.weak_inner.upgrade() else {
-                    if let Some(provider) = self.provider.as_ref() {
+                    if let Some(provider) = self.provider_for(backend) {
                         let _ = provider.start_result(
                             &broker_id,
                             false,
@@ -1623,10 +1856,13 @@ impl Worker {
                 let live_enabled = Arc::new(AtomicBool::new(
                     captured && active_features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT),
                 ));
-                self.by_broker_id.insert(broker_id.clone(), local_id);
+                if let Some(slot) = self.slot_mut(backend) {
+                    slot.by_broker_id.insert(broker_id.clone(), local_id);
+                }
                 self.sessions.insert(
                     local_id,
                     ManagedSession {
+                        backend,
                         broker_id: Some(broker_id),
                         phase: ManagedPhase::Starting,
                         routing: if captured {
@@ -1652,7 +1888,9 @@ impl Worker {
                 );
                 (self.on_event)(BrokerEvent::StartSession(IncomingStart {
                     id: local_id,
+                    backend,
                     captured,
+                    reason,
                     inner,
                     level,
                     icon,
@@ -1668,7 +1906,10 @@ impl Worker {
                 context,
                 features,
             } => {
-                let Some(&local_id) = self.by_broker_id.get(&broker_id) else {
+                let Some(&local_id) = self
+                    .slot(backend)
+                    .and_then(|s| s.by_broker_id.get(&broker_id))
+                else {
                     return;
                 };
                 let decoded_icon = if captured {
@@ -1719,7 +1960,10 @@ impl Worker {
                 session: broker_id,
                 context,
             } => {
-                if let Some(&local_id) = self.by_broker_id.get(&broker_id) {
+                if let Some(&local_id) = self
+                    .slot(backend)
+                    .and_then(|s| s.by_broker_id.get(&broker_id))
+                {
                     if let Some(session) = self.sessions.get(&local_id) {
                         *session.context.lock().unwrap() = context;
                     }
@@ -1729,7 +1973,10 @@ impl Worker {
                 session: broker_id,
                 request_id,
             } => {
-                if let Some(&local_id) = self.by_broker_id.get(&broker_id) {
+                if let Some(&local_id) = self
+                    .slot(backend)
+                    .and_then(|s| s.by_broker_id.get(&broker_id))
+                {
                     if self
                         .sessions
                         .get(&local_id)
@@ -1749,7 +1996,10 @@ impl Worker {
                 transcript,
                 message,
             } => {
-                let Some(local_id) = self.by_broker_id.remove(&broker_id) else {
+                let Some(local_id) = self
+                    .slot_mut(backend)
+                    .and_then(|s| s.by_broker_id.remove(&broker_id))
+                else {
                     return;
                 };
                 if let Some(mut session) = self.sessions.remove(&local_id) {
@@ -1772,9 +2022,41 @@ impl Worker {
                 code,
                 message,
             } => {
-                let Some(local_id) = self.by_broker_id.remove(&broker_id) else {
+                let Some(local_id) = self
+                    .slot_mut(backend)
+                    .and_then(|s| s.by_broker_id.remove(&broker_id))
+                else {
                     return;
                 };
+                if code == ended_codes::INSUFFICIENT_SECURITY {
+                    let Some(session) = self.sessions.get_mut(&local_id) else {
+                        return;
+                    };
+                    let was_starting = session.phase == ManagedPhase::Starting;
+                    session.broker_id = None;
+                    session.phase = ManagedPhase::Done;
+                    session.pending_level = None;
+                    session.latest_live = None;
+                    session.delivery_deadline = None;
+                    session.sync_live_enabled();
+                    let err_msg = message
+                        .clone()
+                        .unwrap_or_else(|| format!("dictation session ended ({code})"));
+                    if let Some(reply) = session.delivery_reply.take() {
+                        let _ = reply.send(Err(err_msg));
+                        self.sessions.remove(&local_id);
+                    } else if was_starting {
+                        self.sessions.remove(&local_id);
+                    } else {
+                        session.failed_closed_error = Some(err_msg);
+                    }
+                    (self.on_event)(BrokerEvent::SecurityRejected {
+                        id: local_id,
+                        backend,
+                        message,
+                    });
+                    return;
+                }
                 let notify_abort = {
                     let Some(session) = self.sessions.get_mut(&local_id) else {
                         return;
@@ -1832,7 +2114,7 @@ impl Worker {
             }
             ProviderEvent::Disconnected { code, message } => {
                 let reason = message.unwrap_or(code);
-                self.handle_disconnect(&reason);
+                self.handle_disconnect(backend, &reason);
             }
         }
     }
@@ -1943,6 +2225,7 @@ mod tests {
                                         major: PROTOCOL_MAJOR,
                                         minor: PROTOCOL_MINOR,
                                         features,
+                                        security_levels: None,
                                     },
                                 )
                                 .unwrap(),
@@ -2063,6 +2346,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let client = BrokerClient::start_with(
                 Some(self.endpoint.clone()),
+                false,
                 Duration::from_millis(50),
                 Duration::from_millis(100),
                 move |event| {
@@ -2093,7 +2377,7 @@ mod tests {
     fn captured_session_negotiates_visualization_and_acknowledges_delivery() {
         let broker = MockBroker::new(Scenario::Accepted);
         let (client, events) = broker.client();
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         let icon = match events.recv_timeout(Duration::from_secs(3)).unwrap() {
             BrokerEvent::Destination { icon, .. } => icon,
             _ => panic!("expected destination event"),
@@ -2135,7 +2419,7 @@ mod tests {
         let (client, events) = broker.client();
 
         // 1. Empty text with submit=true MUST call complete({ text: "", submit: true }).
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
         assert!(matches!(broker.request(), ProviderRequest::Begin));
@@ -2150,7 +2434,7 @@ mod tests {
         ));
 
         // 2. Empty text with submit=false MUST call cancel(code: "no_speech").
-        let session2 = client.begin();
+        let session2 = client.begin(Backend::Wispr);
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(broker.request(), ProviderRequest::Begin));
         assert_eq!(session2.complete("  ", false), Ok(DeliveryOutcome::Applied));
@@ -2166,7 +2450,7 @@ mod tests {
     fn slow_broker_visualization_never_blocks_the_microphone_thread() {
         let broker = MockBroker::new(Scenario::SlowViz);
         let (client, events) = broker.client();
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         broker.request();
         broker.request();
@@ -2190,11 +2474,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let client = BrokerClient::start_with(
             Some(home.path().join("missing.json")),
+            false,
             Duration::from_secs(60),
             Duration::from_secs(60),
             |_| {},
         );
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         assert_eq!(
             session.complete("ordinary", false),
             Ok(DeliveryOutcome::Fallback(None))
@@ -2203,7 +2488,7 @@ mod tests {
 
         let broker = MockBroker::new(Scenario::Declined);
         let (client, events) = broker.client();
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         let icon = match events.recv_timeout(Duration::from_secs(3)).unwrap() {
             BrokerEvent::Destination { icon, .. } => icon,
             _ => panic!("expected destination event"),
@@ -2221,7 +2506,7 @@ mod tests {
         // 1. Captured cloud dictation sends post_process: false.
         let broker = MockBroker::new(Scenario::Accepted);
         let (client, events) = broker.client();
-        let cloud_session = client.begin();
+        let cloud_session = client.begin(Backend::Wispr);
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
         assert!(matches!(broker.request(), ProviderRequest::Begin));
@@ -2243,7 +2528,7 @@ mod tests {
         //    complete(post_process: true), and returns the refined transcript.
         let processed = MockBroker::new(Scenario::DeclinedProcessed);
         let (client, events) = processed.client();
-        let local_session = client.begin();
+        let local_session = client.begin(Backend::Wispr);
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(processed.request(), ProviderRequest::Hello { .. }));
         assert!(matches!(processed.request(), ProviderRequest::Begin));
@@ -2282,7 +2567,7 @@ mod tests {
         ] {
             let broker = MockBroker::new(scenario);
             let (client, _) = broker.client();
-            let session = client.begin();
+            let session = client.begin(Backend::Wispr);
             let (done, completed) = mpsc::channel();
             std::thread::spawn(move || {
                 let _ = done.send(session.complete("keep out of other windows", false));
@@ -2301,7 +2586,7 @@ mod tests {
     fn short_dictation_and_processing_preserve_order_without_more_visualization() {
         let broker = MockBroker::new(Scenario::SlowOffer);
         let (client, _) = broker.client();
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         session.processing_with(status_codes::UPLOADING);
         session.level(0.9);
         assert_eq!(session.complete("short", false), Ok(DeliveryOutcome::Applied));
@@ -2323,7 +2608,7 @@ mod tests {
         for scenario in [Scenario::Accepted, Scenario::PendingOffer] {
             let broker = MockBroker::new(scenario);
             let (client, events) = broker.client();
-            let session = client.begin();
+            let session = client.begin(Backend::Wispr);
             assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
             assert!(matches!(broker.request(), ProviderRequest::Begin));
             if matches!(scenario, Scenario::Accepted) {
@@ -2342,7 +2627,7 @@ mod tests {
     fn heartbeat_keeps_processing_session_alive_and_stops_on_complete() {
         let broker = MockBroker::new(Scenario::Accepted);
         let (client, events) = broker.client();
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(broker.request(), ProviderRequest::Hello { .. }));
         assert!(matches!(broker.request(), ProviderRequest::Begin));
@@ -2409,6 +2694,7 @@ mod tests {
                         major: PROTOCOL_MAJOR,
                         minor: PROTOCOL_MINOR,
                         features: features.clone(),
+                        security_levels: None,
                     },
                 )
                 .unwrap(),
@@ -2431,6 +2717,7 @@ mod tests {
                         ..Default::default()
                     }),
                     features: features.clone(),
+                    reason: None,
                 })
                 .unwrap(),
             );
@@ -2553,6 +2840,7 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel();
         let client = BrokerClient::start_with(
             Some(endpoint),
+            false,
             Duration::from_millis(50),
             Duration::from_millis(100),
             move |ev| {
@@ -2611,7 +2899,7 @@ mod tests {
     fn live_transcript_negotiates_deduplicates_and_increments_revisions() {
         let broker = MockBroker::new(Scenario::Accepted);
         let (client, events) = broker.client();
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(session.wants_live_transcript());
         assert!(matches!(
@@ -2672,7 +2960,7 @@ mod tests {
         //    send live_transcript and cancels cleanly without transmitting text.
         let declined = MockBroker::new(Scenario::Declined);
         let (client, events) = declined.client();
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         let _ = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!session.wants_live_transcript());
         session.live_transcript("private", "");
@@ -2727,6 +3015,7 @@ mod tests {
                         major: PROTOCOL_MAJOR,
                         minor: PROTOCOL_MINOR,
                         features,
+                        security_levels: None,
                     },
                 )
                 .unwrap(),
@@ -2819,13 +3108,14 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel();
         let client = BrokerClient::start_with(
             Some(endpoint),
+            false,
             Duration::from_millis(50),
             Duration::from_millis(100),
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
         );
-        let session = client.begin();
+        let session = client.begin(Backend::Wispr);
         let _ = ev_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!session.wants_live_transcript());
         session.live_transcript("buffered text", "");
@@ -2838,6 +3128,452 @@ mod tests {
             session.complete("buffered text", false),
             Ok(DeliveryOutcome::Applied)
         );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dual_provider_routes_wispr_and_local_independently_and_gracefully_handles_missing_local() {
+        // 1. Without a local slot, begin(Backend::Local) falls back cleanly without panicking.
+        let broker = MockBroker::new(Scenario::Accepted);
+        let (client, events) = broker.client();
+        let local_session = client.begin(Backend::Local);
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(3)).unwrap(),
+            BrokerEvent::Destination { icon: None, .. }
+        ));
+        assert_eq!(
+            local_session.complete("local without slot", false),
+            Ok(DeliveryOutcome::Fallback(None))
+        );
+        drop(client);
+
+        // 2. With has_local = true, both "Wispr Flow" and "Wispr Flow Local" connect
+        //    persistently, route begin/complete independently, tag IncomingStart with
+        //    backend + reason, and isolate disconnects per provider slot.
+        let home = tempfile::tempdir().unwrap();
+        let sock = home.path().join("provider.sock");
+        let endpoint = home.path().join("endpoint.json");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::fs::write(
+            &endpoint,
+            serde_json::to_vec(&Endpoint {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                transport: Transport::Unix,
+                consumer: None,
+                provider: Some(sock.to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (wispr_done_tx, wispr_done_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut conns = HashMap::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let frame = read_frame(&mut reader).unwrap().unwrap();
+                let cmd = parse_raw_command(&frame).unwrap();
+                let (name, features) = match cmd.parse_provider_request().unwrap() {
+                    ProviderRequest::Hello { name, features, .. } => (name, features),
+                    other => panic!("expected hello, got {other:?}"),
+                };
+                write_all(
+                    &mut stream,
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: PROTOCOL_MAJOR,
+                            minor: PROTOCOL_MINOR,
+                            features,
+                            security_levels: Some(vec!["online".into(), "offline".into()]),
+                        },
+                    )
+                    .unwrap(),
+                );
+                conns.insert(name, (stream, reader));
+            }
+            assert!(conns.contains_key(PROVIDER_NAME_WISPR));
+            assert!(conns.contains_key(PROVIDER_NAME_LOCAL));
+
+            let (mut wispr_s, mut wispr_r) = conns.remove(PROVIDER_NAME_WISPR).unwrap();
+            let (mut local_s, mut local_r) = conns.remove(PROVIDER_NAME_LOCAL).unwrap();
+
+            // Wispr begin -> s-wispr
+            let frame = read_frame(&mut wispr_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Begin
+            ));
+            write_all(
+                &mut wispr_s,
+                &encode_ok(cmd.id, &BeginReply { session: "s-wispr".into() }).unwrap(),
+            );
+            write_all(
+                &mut wispr_s,
+                &encode_event(&ProviderEvent::TargetUpdated {
+                    session: "s-wispr".into(),
+                    captured: true,
+                    target: None,
+                    context: None,
+                    features: Vec::new(),
+                })
+                .unwrap(),
+            );
+
+            // Local begin -> s-local
+            let frame = read_frame(&mut local_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Begin
+            ));
+            write_all(
+                &mut local_s,
+                &encode_ok(cmd.id, &BeginReply { session: "s-local".into() }).unwrap(),
+            );
+            write_all(
+                &mut local_s,
+                &encode_event(&ProviderEvent::TargetUpdated {
+                    session: "s-local".into(),
+                    captured: true,
+                    target: None,
+                    context: None,
+                    features: Vec::new(),
+                })
+                .unwrap(),
+            );
+
+            // Drop the Wispr connection mid-flight: Local session MUST stay unaffected!
+            drop(wispr_r);
+            drop(wispr_s);
+            let _ = wispr_done_tx.send(());
+
+            // Local completes cleanly despite Wispr disconnect.
+            let frame = read_frame(&mut local_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Complete { session, transcript, .. }
+                    if session == "s-local" && transcript.text == "still alive"
+            ));
+            write_all(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            write_all(
+                &mut local_s,
+                &encode_event(&ProviderEvent::Finished {
+                    session: "s-local".into(),
+                    applied: true,
+                    transcript: None,
+                    message: None,
+                })
+                .unwrap(),
+            );
+
+            // Send security_switch StartSession on Local and verify reason + backend.
+            write_all(
+                &mut local_s,
+                &encode_event(&ProviderEvent::StartSession {
+                    session: "s-switch".into(),
+                    captured: false,
+                    target: None,
+                    context: None,
+                    features: Vec::new(),
+                    reason: Some(dictation_api::start_reasons::SECURITY_SWITCH.into()),
+                })
+                .unwrap(),
+            );
+            let frame = read_frame(&mut local_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::StartResult {
+                    session,
+                    accepted: true,
+                    ..
+                } if session == "s-switch"
+            ));
+            write_all(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            write_all(
+                &mut local_s,
+                &encode_event(&ProviderEvent::TargetUpdated {
+                    session: "s-switch".into(),
+                    captured: true,
+                    target: None,
+                    context: None,
+                    features: Vec::new(),
+                })
+                .unwrap(),
+            );
+            let frame = read_frame(&mut local_r).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Complete { session, .. } if session == "s-switch"
+            ));
+            write_all(&mut local_s, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            write_all(
+                &mut local_s,
+                &encode_event(&ProviderEvent::Finished {
+                    session: "s-switch".into(),
+                    applied: true,
+                    transcript: None,
+                    message: None,
+                })
+                .unwrap(),
+            );
+        });
+
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let client = BrokerClient::start_with(
+            Some(endpoint),
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        );
+
+        let w = client.begin(Backend::Wispr);
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            BrokerEvent::Destination { id, .. } if id == w.id
+        ));
+        let l = client.begin(Backend::Local);
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            BrokerEvent::Destination { id, .. } if id == l.id
+        ));
+
+        wispr_done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Give the Wispr pump a moment to observe EOF and disconnect Wispr only.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(w.complete("dropped", false).is_err());
+        assert_eq!(
+            l.complete("still alive", false),
+            Ok(DeliveryOutcome::Applied)
+        );
+
+        let incoming = match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::StartSession(s) => s,
+            _ => panic!("expected security_switch StartSession"),
+        };
+        assert_eq!(incoming.backend, Backend::Local);
+        assert_eq!(
+            incoming.reason.as_deref(),
+            Some(dictation_api::start_reasons::SECURITY_SWITCH)
+        );
+        let switched = incoming.accept().unwrap();
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            BrokerEvent::Destination { id, .. } if id == switched.id
+        ));
+        assert_eq!(
+            switched.complete("secure", false),
+            Ok(DeliveryOutcome::Applied)
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn insufficient_security_on_begin_and_ended_emits_security_rejected_without_disconnecting() {
+        let home = tempfile::tempdir().unwrap();
+        let sock = home.path().join("provider.sock");
+        let endpoint = home.path().join("endpoint.json");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::fs::write(
+            &endpoint,
+            serde_json::to_vec(&Endpoint {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                transport: Transport::Unix,
+                consumer: None,
+                provider: Some(sock.to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let server = std::thread::spawn(move || {
+            // Only ONE accept: if either security rejection disconnected the
+            // provider, the subsequent begin() would hang waiting for accept.
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // 1. Handshake
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            let features = match cmd.parse_provider_request().unwrap() {
+                ProviderRequest::Hello { features, .. } => features,
+                other => panic!("expected hello, got {other:?}"),
+            };
+            write_all(
+                &mut stream,
+                &encode_ok(
+                    cmd.id,
+                    &HelloReply {
+                        major: PROTOCOL_MAJOR,
+                        minor: PROTOCOL_MINOR,
+                        features,
+                        security_levels: Some(vec!["online".into(), "offline".into()]),
+                    },
+                )
+                .unwrap(),
+            );
+
+            // 2. First begin -> proactive ApiError(insufficient_security).
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Begin
+            ));
+            write_all(
+                &mut stream,
+                &encode_error(
+                    cmd.id,
+                    &ApiError::new(
+                        error_codes::INSUFFICIENT_SECURITY,
+                        "focused app requires offline",
+                    ),
+                )
+                .unwrap(),
+            );
+
+            // 3. Second begin on the SAME persistent connection succeeds, then
+            //    receives Ended(insufficient_security) during Capturing.
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Begin
+            ));
+            write_all(
+                &mut stream,
+                &encode_ok(cmd.id, &BeginReply { session: "s-reactive".into() }).unwrap(),
+            );
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::Ended {
+                    session: "s-reactive".into(),
+                    code: ended_codes::INSUFFICIENT_SECURITY.into(),
+                    message: Some("consumer requires offline".into()),
+                })
+                .unwrap(),
+            );
+
+            // 4. Third begin on the SAME connection enters Delivering, then
+            //    Ended(insufficient_security) unblocks delivery_reply fail-closed.
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Begin
+            ));
+            write_all(
+                &mut stream,
+                &encode_ok(
+                    cmd.id,
+                    &BeginReply {
+                        session: "s-delivering".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Complete { session, .. } if session == "s-delivering"
+            ));
+            write_all(&mut stream, &encode_ok(cmd.id, &EmptyOk {}).unwrap());
+            write_all(
+                &mut stream,
+                &encode_event(&ProviderEvent::Ended {
+                    session: "s-delivering".into(),
+                    code: ended_codes::INSUFFICIENT_SECURITY.into(),
+                    message: Some("blocked in delivery".into()),
+                })
+                .unwrap(),
+            );
+        });
+
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let client = BrokerClient::start_with(
+            Some(endpoint),
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        );
+
+        // Proactive rejection on begin
+        let s1 = client.begin(Backend::Wispr);
+        match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::SecurityRejected {
+                id,
+                backend,
+                message,
+            } => {
+                assert_eq!(id, s1.id);
+                assert_eq!(backend, Backend::Wispr);
+                assert_eq!(message.as_deref(), Some("focused app requires offline"));
+            }
+            _ => panic!("expected SecurityRejected from begin"),
+        }
+        assert!(
+            s1.complete("must fail closed", false).is_err(),
+            "security-rejected begin must never fall back to global typing"
+        );
+
+        // Reactive rejection via Ended(insufficient_security) on the SAME connection
+        let s2 = client.begin(Backend::Wispr);
+        match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::SecurityRejected {
+                id,
+                backend,
+                message,
+            } => {
+                assert_eq!(id, s2.id);
+                assert_eq!(backend, Backend::Wispr);
+                assert_eq!(message.as_deref(), Some("consumer requires offline"));
+            }
+            _ => panic!("expected SecurityRejected from Ended"),
+        }
+        assert!(
+            s2.complete("must fail closed", false).is_err(),
+            "security-rejected session must fail closed"
+        );
+
+        // Ended(insufficient_security) while Delivering unblocks delivery_reply with Err
+        let s3 = client.begin(Backend::Wispr);
+        let s3_id = s3.id;
+        assert!(s3.complete("blocked", false).is_err());
+        match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            BrokerEvent::SecurityRejected {
+                id,
+                backend,
+                message,
+            } => {
+                assert_eq!(id, s3_id);
+                assert_eq!(backend, Backend::Wispr);
+                assert_eq!(message.as_deref(), Some("blocked in delivery"));
+            }
+            _ => panic!("expected SecurityRejected from Delivering Ended"),
+        }
+
         drop(client);
         server.join().unwrap();
     }

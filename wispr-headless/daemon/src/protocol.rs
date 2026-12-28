@@ -154,6 +154,12 @@ pub enum Command {
         code: String,
         message: Option<String>,
     },
+    #[serde(skip)]
+    BrokerSecurityRejected {
+        id: u64,
+        backend: Backend,
+        message: Option<String>,
+    },
     /// `status:audioLevel`.
     Level {
         value: f64,
@@ -305,7 +311,7 @@ pub enum Event {
 }
 
 /// Where a dictation's audio goes.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     /// Wispr's service, as for Wispr's own dictations.

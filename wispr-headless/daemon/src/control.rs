@@ -64,6 +64,9 @@ pub enum Input {
     Cancel,
     /// Broker or Consumer terminated the active capturing session.
     RemoteCancel,
+    /// Broker switched an active capture directly to local ASR on a security
+    /// boundary, keeping any held push-to-talk shortcut active until release.
+    SwitchToLocal { hands_free: bool },
     /// Wispr's `status:dictationStatus`.
     WisprStatus(String),
     /// `status:popo`: Wispr's dictation is hands-free.
@@ -379,6 +382,18 @@ impl Control {
                 }
                 _ => {}
             },
+            Input::SwitchToLocal { hands_free } => {
+                if matches!(self.phase, Phase::Wispr { .. } | Phase::Idle | Phase::Armed) {
+                    self.phase = Phase::Local {
+                        hands_free,
+                        since: now,
+                    };
+                    self.local_bar = true;
+                    self.ptt_down = false;
+                    self.wispr_recording = false;
+                    self.wispr_hands_free = false;
+                }
+            }
             Input::WisprStatus(value) => match value.as_str() {
                 "initializing" => {
                     if self.local_recording() {
@@ -1403,5 +1418,82 @@ mod tests {
         assert_eq!(s.clicks.last(), Some(&"stop"));
         s.wispr_status("idle");
         assert!(s.ctl.can_start());
+    }
+
+    #[test]
+    fn switch_to_local_preserves_held_wispr_ptt_until_release() {
+        let mut s = Sim::new();
+        s.down(0, OPTION);
+        s.advance(200);
+        assert!(s.ptt && s.wispr == WisprSim::Ptt);
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::PttHeld);
+
+        // Daemon cancels Wispr externally, adopts the live mic into local ASR,
+        // and feeds SwitchToLocal without releasing the held OPTION chord.
+        s.ptt = false;
+        s.wispr = WisprSim::Idle;
+        s.local = true;
+        let actions = s
+            .ctl
+            .input(Input::SwitchToLocal { hands_free: false }, s.at(300));
+        assert!(
+            actions.is_empty(),
+            "SwitchToLocal must not emit WisprKey, ResetShortcut, or StartLocal: {actions:?}"
+        );
+        assert!(s.ctl.local_recording());
+        assert!(!s.ctl.wispr_owns_bar());
+        assert_eq!(s.ctl.capture_mode(), CaptureMode::PttHeld);
+
+        // Consumer RemoteEnd is rejected while the user still holds OPTION.
+        s.feed(Input::RemoteEnd);
+        assert!(s.local && s.ctl.local_recording());
+
+        // Releasing the original wispr: hotkey ends the local dictation cleanly.
+        s.up(1_500, OPTION);
+        assert!(!s.local);
+        assert_eq!(s.finishing, 1);
+        assert_eq!(s.bar.last(), Some(&"processing"));
+        s.transcribed(true);
+        assert_eq!(s.bar.last(), Some(&"idle"));
+        assert!(s.ctl.wispr_owns_bar());
+        assert!(s.ctl.can_start());
+        s.settle(2_000);
+    }
+
+    #[test]
+    fn switch_to_local_from_idle_and_armed_handles_hands_free_end() {
+        // From external Wispr recording (Phase::Idle with wispr_recording=true).
+        let mut ctl = Control::new(Duration::from_secs(600));
+        let now = Instant::now();
+        ctl.input(Input::WisprStatus("listening".into()), now);
+        assert!(!ctl.can_start());
+        let actions = ctl.input(Input::SwitchToLocal { hands_free: true }, now);
+        assert!(actions.is_empty());
+        assert!(ctl.local_recording());
+        assert!(!ctl.wispr_owns_bar());
+        assert_eq!(ctl.capture_mode(), CaptureMode::HandsFree);
+        let end_actions = ctl.input(Input::RemoteEnd, now);
+        assert_eq!(
+            end_actions,
+            vec![
+                Action::EndLocal,
+                Action::BarStatus("processing"),
+                Action::ResetShortcut
+            ]
+        );
+        assert!(ctl.can_start());
+
+        // From Phase::Armed.
+        let mut ctl = Control::new(Duration::from_secs(600));
+        ctl.input(Input::Down(Backend::Wispr), now);
+        let actions = ctl.input(Input::SwitchToLocal { hands_free: false }, now);
+        assert!(actions.is_empty());
+        assert!(ctl.local_recording());
+        assert_eq!(ctl.capture_mode(), CaptureMode::PttHeld);
+        let end_actions = ctl.input(Input::End, now);
+        assert_eq!(
+            end_actions,
+            vec![Action::EndLocal, Action::BarStatus("processing")]
+        );
     }
 }
